@@ -15,7 +15,7 @@ import warnings
 
 from .context import _path, _root
 from .core import HarnessError, _git, canonical, digest
-from .file_io import FileReadError, ParentDirectory, _read_regular_file, hash_regular_siblings
+from .file_io import FileReadError, ParentDirectory, _read_regular_file
 from . import native
 from .execution_ledger import sanitized
 from .impact_cache import locked_cache
@@ -114,15 +114,7 @@ def _source_bytes(paths, files, reasons, load):
         # Select before dispatch. Never hide a native refusal by retrying.
         names = sorted(paths, key=lambda n: str(paths[n][0].parent))
         inputs = [paths[name][0] for name in names]
-        mode = native._mode()
-        if mode == "native" or (mode == "auto" and os.name != "nt"):
-            rows = native.hash_files(inputs, max_bytes=262144)
-        else:
-            if mode == "auto":
-                native.find_binary()  # Still verify the installed binary.
-            rows = []
-            for _, group in groupby(inputs, key=lambda path: str(path.parent)):
-                rows.extend(hash_regular_siblings(list(group), max_bytes=262144))
+        rows = native.hash_grouped(inputs, max_bytes=262144)
         for name, row in zip(names, rows, strict=True):
             if Path(row["path"]) != paths[name][0] or row["bytes"] != paths[name][1]:
                 raise HarnessError("Source changed during impact analysis")

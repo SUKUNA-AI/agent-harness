@@ -8,8 +8,6 @@ from __future__ import annotations
 import hashlib
 import importlib
 import marshal
-import os
-from itertools import groupby
 from pathlib import Path
 import sys
 import types
@@ -41,22 +39,8 @@ IDENTITY_REQUIRED = tuple(IDENTITY_PROPERTIES)
 
 
 def _package_hashes(paths):
-    from . import native
-    from .file_io import hash_regular_siblings
-
-    limit = 2 * 1024 * 1024
-    mode = native._mode()
-    if mode == "native" or (mode == "auto" and os.name != "nt"):
-        return native.hash_files(paths, max_bytes=limit)
-    # On Windows, pinning a full ancestor chain per small file dominates
-    # package identity. Select this operation before dispatch, never retry a
-    # rejected native request. Keep validating installed/override metadata.
-    if mode == "auto":
-        native.find_binary()
-    rows = []
-    for _, siblings in groupby(paths, key=lambda p: str(p.parent)):
-        rows.extend(hash_regular_siblings(list(siblings), max_bytes=limit))
-    return rows
+    from .native import hash_grouped
+    return hash_grouped(paths, max_bytes=2 * 1024 * 1024)
 
 
 def _package_paths(root):

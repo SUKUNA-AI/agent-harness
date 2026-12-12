@@ -223,6 +223,23 @@ def lua_policy(source, context):
         return worker.request(find_binary(required=True), "lua_policy", dict(source=source, context=context), 1000)
 
 
+def hash_grouped(paths, *, max_bytes):
+    """Hash in order. Adjacent siblings can share pinned ancestors on Windows."""
+    from itertools import groupby
+    from .file_io import hash_regular_siblings
+
+    mode = _mode()
+    if mode == "native" or (mode == "auto" and os.name != "nt"):
+        return hash_files(paths, max_bytes=max_bytes)
+    # Decide before dispatch. Invalid binary metadata must still fail in auto.
+    if mode == "auto":
+        find_binary()
+    rows = []
+    for _, group in groupby(paths, key=lambda p: str(p.parent)):
+        rows.extend(hash_regular_siblings(list(group), max_bytes=max_bytes))
+    return rows
+
+
 def hash_files(paths, *, max_bytes):
     """Batch verified hashes. Never substitute Python after a worker refusal."""
     from .file_io import hash_regular_file

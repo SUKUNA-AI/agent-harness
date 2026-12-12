@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_harness import impact
+from agent_harness import file_io, impact
 from agent_harness.core import HarnessError, canonical
 from agent_harness.impact import analyze
 from agent_harness.repomap_queries import query_repository, impact_dispatch
@@ -188,7 +188,7 @@ class ImpactTests(unittest.TestCase):
         mode = "auto" if os.name == "nt" else "python"
         with patch.object(impact.native, "_mode", return_value=mode), \
                 patch.object(impact.native, "find_binary", return_value=None) as verify, \
-                patch.object(impact, "hash_regular_siblings", side_effect=changed), \
+                patch.object(file_io, "hash_regular_siblings", side_effect=changed), \
                 patch.object(impact.native, "hash_files", side_effect=AssertionError("unexpected dispatch")):
             with self.assertRaisesRegex(HarnessError, "changed"):
                 self.lookup(cache_dir=self.cache)
@@ -200,7 +200,7 @@ class ImpactTests(unittest.TestCase):
     def test_no_retry_after_native_refusal(self):
         with patch.object(impact.native, "_mode", return_value="native"), \
                 patch.object(impact.native, "hash_files", side_effect=HarnessError("refused")), \
-                patch.object(impact, "hash_regular_siblings", side_effect=AssertionError("fallback")):
+                patch.object(file_io, "hash_regular_siblings", side_effect=AssertionError("fallback")):
             with self.assertRaisesRegex(HarnessError, "refused"):
                 self.lookup(cache_dir=self.cache)
         self.assertFalse(list(self.cache.iterdir()))
