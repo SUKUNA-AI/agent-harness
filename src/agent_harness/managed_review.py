@@ -14,7 +14,7 @@ from .file_io import read_regular_file
 from .strict_yaml import loads, validate
 from .supervisor_store import atomic_write
 from .task_packets import compile_packet, preflight, invoke, schema_file
-from .scheduling import plan_reviewer_effort
+from .scheduling import plan_risk, plan_reviewer_effort, reviewer_route
 
 
 class ReceiptRecord(TypedDict):
@@ -52,8 +52,15 @@ def _readonly_context(supervisor, run, schema, candidate):
     files.append(Path(schema))
     directory = attempt / "review-context"
     directory.mkdir(mode=0o700, exist_ok=True)
-    difference = git(supervisor.state["cwd"], "diff", "--no-ext-diff", "--no-textconv", "--binary",
-        supervisor.state["revision"], "--")
+    if supervisor.state["revision"] == "non-git":
+        from .core import changed_paths, read_json
+        baseline = read_json(run.path / "origin-baseline.json")
+        difference = json.dumps({"format": "snapshot_changes", "changes": [
+            {"path": path, "before": baseline["files"].get(path), "after": candidate["files"].get(path)}
+            for path in changed_paths(baseline, candidate)]}, sort_keys=True).encode()
+    else:
+        difference = git(supervisor.state["cwd"], "diff", "--no-ext-diff", "--no-textconv", "--binary",
+            supervisor.state["revision"], "--")
     if len(difference) > 4 * 1024 * 1024:
         raise HarnessError("Read-only combined diff exceeds review context bound")
     diff_path = directory / "combined.diff"
@@ -178,16 +185,67 @@ def _publish_verdict_record(receipts, receipt_index, intent, completion, candida
     return receipts.publish(record)
 
 
+def _self_review(supervisor, run, candidate_digest, plan_digest, *, publish=False):
+    """Controller checks on the final bytes, separately from the fresh reviewer."""
+    from .model_profiles import active
+    profile = active(supervisor)
+    if not profile:
+        return None
+    from .core import changed_paths, read_json, scope_errors
+    from .runner import validate_artifacts
+    state = run.state()
+    contract = run.contract(state)
+    current = run.assert_current(state, contract)
+    baseline = read_json(run.path / "origin-baseline.json")
+    if current["digest"] != candidate_digest or scope_errors(contract, baseline, current):
+        raise HarnessError("SELF_REVIEW: candidate, inputs or write scope changed")
+    checks = {}
+    for check in supervisor.contract["acceptance"]:
+        if check["kind"] != "command" or not check["required"]:
+            continue
+        result = read_json(run.attempt_dir(state) / "checks" / check["id"] / "result.json")
+        if (result["check_id"] != check["id"] or result["status"] != "passed"
+                or result["candidate_digest"] != candidate_digest or validate_artifacts(run, result)):
+            raise HarnessError("SELF_REVIEW: missing, failed or stale check " + check["id"])
+        checks[check["id"]] = digest(result)
+    changed = changed_paths(baseline, current)
+    event = {"kind": "self_review", "schema_version": 1, "verdict": "passed",
+             "run_id": supervisor.state["run_id"], "profile": profile, "plan_digest": plan_digest,
+             "candidate_digest": candidate_digest, "baseline_digest": baseline["digest"],
+             "contract_digest": supervisor.state["contract_digest"], "attempt": state["current_attempt"],
+             "changed_paths_digest": digest(changed), "changed_count": len(changed), "required_checks": checks}
+    if not any(row["payload"] == event for row in supervisor.store.events()):
+        if not publish:
+            raise HarnessError("SELF_REVIEW: fresh candidate evidence missing")
+        supervisor.store.append_event(event)
+    return digest(event)
+
+
+def _review_plan(supervisor):
+    path = supervisor.state["plan_path"]
+    if path:
+        plan = supervisor.store.read(path, "agent-plan.tooling.v1.schema.json")
+        return plan, digest(plan)
+    if supervisor.contract["mode"] != "native":
+        raise HarnessError("Managed final review requires a frozen plan")
+    return None, None
+
+
 def evidence_errors(supervisor, candidate_digest):
     """Validate the final reviewer subject and raw artifact without model work."""
     records = supervisor.receipts().records()
-    plan_digest = digest(supervisor.store.read(supervisor.state["plan_path"], "agent-plan.tooling.v1.schema.json"))
+    plan, plan_digest = _review_plan(supervisor)
     reviews = [r for r in records if r["plan_digest"] == plan_digest and r["record_type"] == "review" and r["payload"]["candidate_digest"] == candidate_digest and r["payload"]["verdict"] == "approved"]
     if not reviews:
         return ["final-review receipt missing"]
     try:
+        from .model_profiles import active
+        if active(supervisor):
+            ref = _self_review(supervisor, supervisor._core(), candidate_digest, plan_digest)
+            if ref not in reviews[-1]["input_refs"]:
+                return ["SELF_REVIEW: independent review does not cover this attempt"]
         binding = _review_binding(supervisor)
-    except (HarnessError, OSError, ValueError) as error:
+    except (HarnessError, OSError, ValueError, KeyError) as error:
         return [str(error)]
     if binding and (reviews[-1]["schema_version"] != 2 or reviews[-1]["payload"].get("review_binding") != binding):
         return ["final-review policy/schema subject mismatch"]
@@ -296,8 +354,15 @@ def review_candidate(supervisor, run, candidate):
     receipt_records = cast(list[ReceiptRecord], accounting["records"])
     receipt_index = {record["record_id"]: record for record in receipt_records}
     binding = _review_binding(supervisor)
-    plan_digest = digest(supervisor.store.read(supervisor.state["plan_path"], "agent-plan.tooling.v1.schema.json"))
+    plan, plan_digest = _review_plan(supervisor)
+    try:
+        self_ref = _self_review(supervisor, run, candidate["digest"], plan_digest, publish=True)
+    except (HarnessError, OSError, ValueError, KeyError) as error:
+        supervisor.transition("BLOCKED_AMBIGUOUS", "SELF_REVIEW: " + str(error))
+        return None
     cached = [r for r in receipt_records if r["plan_digest"] == plan_digest and r["record_type"] == "review" and r["payload"]["candidate_digest"] == candidate["digest"]]
+    if self_ref:
+        cached = [r for r in cached if self_ref in r["input_refs"]]
     if binding:
         if any(r["schema_version"] == 2 and r["payload"].get("review_binding") != binding for r in cached):
             raise HarnessError("Final-review policy/schema subject mismatch")
@@ -312,6 +377,7 @@ def review_candidate(supervisor, run, candidate):
     all_intents = [r for r in accounting["intents"].values() if r["node_id"] == "@review"]
     intents = [r for r in all_intents if r["plan_digest"] == plan_digest]
     matching = [r for r in intents if r["payload"]["candidate_digest"] == candidate["digest"]
+        and (not self_ref or self_ref in r["input_refs"])
         and (r["payload"].get("review_binding") == binding if binding else r["schema_version"] == 1)]
     matching_completions = cast(list[ReceiptRecord], [accounting["completions"][r["invocation_id"]]
         for r in matching if r["invocation_id"] in accounting["completions"]])
@@ -353,9 +419,9 @@ def review_candidate(supervisor, run, candidate):
             return None
         if not supervisor._model_budget_ok(for_spawn=True):
             return None
-        review_adapter = supervisor._adapter()
         tool_ref = None
         backend = supervisor.contract.get("review_execution", {}).get("backend", "codex")
+        review_adapter, effort = reviewer_route(supervisor, plan, backend, effort=plan_reviewer_effort(plan))
         if binding:
             schema = Path(_bound_schema(binding))
         else:
@@ -369,14 +435,14 @@ def review_candidate(supervisor, run, candidate):
         # Both qualified native clients receive only source plus these exact
         # frozen evidence files; neither reviewer gains the private run store.
         tooling_selected = ("review_execution" in supervisor.contract or "execution" in supervisor.contract
-                or any("execution" in row for row in supervisor.store.read(supervisor.state["plan_path"], "agent-plan.tooling.v1.schema.json")["tasks"]))
+                or any("execution" in row for row in (plan or {}).get("tasks", ())))
         context_paths, read_context = (_readonly_context(supervisor, run, schema, candidate)
             if tooling_selected and backend in {"codex", "opencode"} else (None, None))
         if tooling_selected:
             from .execution import prepare as prepare_execution, selection
             try:
                 review_adapter, tool_ref = prepare_execution(supervisor, selection(supervisor.contract, review=True),
-                    root=supervisor.state["cwd"], role="reviewer", node_id="@review",
+                    root=supervisor.state["cwd"], role="reviewer", node_id="@review", risk=plan_risk(plan),
                     attempt_id="review-" + str(len(all_intents) + 1),
                     **({"read_context": context_paths} if context_paths else {}))
             except HarnessError as error:
@@ -388,6 +454,8 @@ def review_candidate(supervisor, run, candidate):
         # This is a fresh session: the integrator's exact thread remains intact
         # for bounded repairs by the same combined-candidate owner.
         prompt = compile_packet(supervisor, "HARNESS_FINAL_REVIEW\nReview the final frozen candidate read-only. "
+            "Independently inspect every final code change, however small, including the last repair. "
+            "Self-review your findings and evidence before returning the verdict. "
             "Compare the ORIGINAL mission against all requirements, outputs, combined diff and raw evidence. "
             "Do not edit, spawn, change settings, commit or publish. Return only structured schema output. "
             "Use changes_requested for defects and blocked for missing evidence. Read every required part. "
@@ -395,7 +463,7 @@ def review_candidate(supervisor, run, candidate):
                "Use the supervisor check outputs without rerunning commands. Return one JSON object without code fences. " if read_context else ""), {
                 "goal": supervisor.contract["task"]["objective"], "task": supervisor.contract["task"],
                 "mission": supervisor.contract.get("mission"),
-                "plan": supervisor.store.read(supervisor.state["plan_path"], "agent-plan.tooling.v1.schema.json"),
+                "plan": plan,
                 "acceptance": supervisor.contract["acceptance"], "candidate_digest": candidate["digest"],
                 "raw_evidence": str(run.attempt_dir()),
                 **({"read_context": read_context} if read_context else {}),
@@ -403,11 +471,11 @@ def review_candidate(supervisor, run, candidate):
                 "prior_reviewer_failure": prior_failure,
                 "completion_policy": binding,
                 "required_verdict_version": 3 if binding else 2 if supervisor.contract["schema_version"] == 2 else 1})
-        effort = plan_reviewer_effort(supervisor.store.read(supervisor.state["plan_path"], "agent-plan.tooling.v1.schema.json"))
-        if backend == "opencode":
-            effort = None
-        preflight(review_adapter, prompt, read_only=True, write_authorized=False,
-            native_children=False, output_schema=str(schema), reasoning_effort=effort)
+        review_options = dict(read_only=True, write_authorized=False, native_children=False,
+                              output_schema=str(schema), reasoning_effort=effort)
+        if backend == "codex" and supervisor.state["revision"] == "non-git":
+            review_options["allow_non_git"] = True
+        preflight(review_adapter, prompt, **review_options)
         with GlobalSlots(supervisor.state_dir).acquire(supervisor.state["run_id"], "@review", "reviewer",
                 cancel_file=supervisor.path / "cancel.yaml", timeout=min(60, supervisor.remaining())) as slot:
             if tool_ref:
@@ -416,8 +484,7 @@ def review_candidate(supervisor, run, candidate):
                 from .execution import revalidate, selection
                 from .task_packets import NotDispatched
                 try:
-                    preflight(review_adapter, prompt, read_only=True, write_authorized=False,
-                        native_children=False, output_schema=str(schema), reasoning_effort=effort)
+                    preflight(review_adapter, prompt, **review_options)
                     revalidate(review_adapter, review_adapter.binding,
                         selection(supervisor.contract, review=True))
                 except (HarnessError, OSError, ValueError) as error:
@@ -425,10 +492,9 @@ def review_candidate(supervisor, run, candidate):
                     raise NotDispatched(str(error)) from error
             intent = receipts.intent("@review", "review-" + str(len(all_intents) + 1), checkout=supervisor.state["cwd"],
                 owner=slot.value["lease_id"], candidate_digest=candidate["digest"], review_binding=binding,
-                input_refs=[tool_ref["digest"]] if tool_ref else (), tool_provenance=tool_ref)
+                input_refs=[r for r in (self_ref, tool_ref and tool_ref["digest"]) if r], tool_provenance=tool_ref)
             start = time.monotonic()
-            result = invoke(review_adapter, prompt, slot=slot, cwd=supervisor.state["cwd"], read_only=True,
-                write_authorized=False, native_children=False, output_schema=str(schema), reasoning_effort=effort,
+            result = invoke(review_adapter, prompt, slot=slot, cwd=supervisor.state["cwd"], **review_options,
                 timeout=invocation_timeout(supervisor, "reviewer"),
                 deadline=supervisor.state["deadline"], cancel_file=supervisor.path / "cancel.yaml",
                 on_process=lambda value: (slot.bind(value), supervisor._on_process(value)),

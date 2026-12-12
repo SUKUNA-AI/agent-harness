@@ -10,7 +10,7 @@ from .core import HarnessError, digest
 from .file_io import read_regular_file
 from .strict_yaml import _schema, validate
 from .supervisor_store import atomic_write
-from .scheduling import plan_reviewer_effort
+from .scheduling import plan_risk, reviewer_route
 
 STATE_SCHEMA = 'work-state.v3.schema.json'
 RUNTIME_STATE_SCHEMA = 'work-state.v4.schema.json'
@@ -346,26 +346,26 @@ def assess(supervisor, plan):
     else:
         if not supervisor._model_budget_ok(for_spawn=True):
             return None
-        adapter, tool_ref = supervisor._adapter(), None
         from .tooling_state import enabled as tooling_enabled
-        backend = 'codex'
+        from .execution import prepare as prepare_execution, selection
+        selected = selection(supervisor.contract, review=True)
+        backend = selected.get('backend', 'codex')
+        adapter, effort = reviewer_route(supervisor, plan, backend)
+        tool_ref = None
         if tooling_enabled(supervisor.contract, plan):
-            from .execution import prepare as prepare_execution, selection
-            selected = selection(supervisor.contract, review=True)
-            backend = selected.get('backend', 'codex')
-            adapter, tool_ref = prepare_execution(supervisor, selected,
+            adapter, tool_ref = prepare_execution(supervisor, selected, risk=plan_risk(plan),
                 root=supervisor.state['source_cwd'], role='reviewer', node_id='@plan-quality', attempt_id=template['attempt_id'])
         if backend == 'codex' and not adapter.capabilities().get('output_schema'):
             raise HarnessError('Configured plan-quality reviewer requires structured output capability')
         schema_ref = quality['policy_ref']['output_schema_ref']
         schema_path = supervisor.store.path(schema_ref['path'])
         prompt = compile_packet(supervisor, 'HARNESS_PLAN_QUALITY\nPurpose plan_quality. Review the original request and frozen plan read-only. '
+            'Self-review the findings against the frozen evidence before submitting. '
             'Judge coherent outcomes, dependency acceptance, shared owners and actual check value. '
             'Do not split a justified atomic operation; reject unrelated giant outcomes or cosmetic fragments. '
             'Do not rewrite requirements/requiredness or trusted bindings. Return the exact supplied binding and per-node rationales. '
             'Do not edit, spawn, publish, change model/provider/effort/settings or call session connectors.',
             {'purpose': 'plan_quality', 'binding': binding, 'input': input_value, 'input_ref': input_ref})
-        effort = plan_reviewer_effort(plan) if backend == 'codex' else None
         preflight(adapter, prompt, read_only=True, write_authorized=False, native_children=False,
             output_schema=str(schema_path), reasoning_effort=effort)
         quality['phase'] = 'reviewing'

@@ -255,7 +255,7 @@ def _verify_qualification_ref(supervisor, binding, *, require_execution=False, s
         execution_log=execution_log)
 
 
-def _configured(supervisor, selected, *, root, role, node_id, attempt_id, read_context=None):
+def _configured(supervisor, selected, *, root, role, node_id, attempt_id, read_context=None, risk='normal'):
     """Configure first, then ask the native verifier for fresh strong claims.
 
     This helper does not reserve a model/planning slot or mutate run state. Its
@@ -266,7 +266,13 @@ def _configured(supervisor, selected, *, root, role, node_id, attempt_id, read_c
     validate_selection(selected)
     profile_role = {"owner": "worker", "helper": "worker", "architect": "planner"}.get(role, role)
     backend = selected.get("backend", "codex")
+    from .model_profiles import active, route
+    if backend != "codex" and active(supervisor):
+        raise HarnessError("Codex profiles cannot mix external task backends")
     adapter = supervisor._adapter(backend)
+    if backend == "codex":
+        from .scheduling import model_role
+        adapter, _ = route(supervisor, adapter, "coordinator" if node_id == "@root" else model_role(role), risk=risk)
     capabilities = adapter.capabilities(deadline=supervisor.state["deadline"])
     if capabilities.get("status") == "unsupported":
         raise HarnessError("UNSUPPORTED_CAPABILITY: " + backend + " version " + str(capabilities.get("version", "unknown")))
@@ -346,7 +352,7 @@ def admit_reviewer(supervisor):
         root=supervisor.state["cwd"], role="reviewer", node_id="@review-admission", attempt_id="admission")[0]
 
 
-def prepare(supervisor, selected, *, root, role, node_id, attempt_id, worktree=None, prior=None, read_context=None):
+def prepare(supervisor, selected, *, root, role, node_id, attempt_id, worktree=None, prior=None, read_context=None, risk='normal'):
     """Fresh native qualification before model admission; source-bound receipt.
 
     `prior` is required on exact resume and checked before any model slot. The
@@ -362,7 +368,7 @@ def prepare(supervisor, selected, *, root, role, node_id, attempt_id, worktree=N
             _verify_qualification_ref(supervisor, saved)
         adapter, profile, readiness, native, capabilities, root, cache, graph = _configured(
             supervisor, selected, root=root, role=role, node_id=node_id, attempt_id=attempt_id,
-            read_context=read_context)
+            read_context=read_context, risk=risk)
         info = root.stat()
         identity = {"backend": backend, "executable": list(getattr(adapter, "executable", ())),
             "binary_sha256": capabilities.get("binary_sha256", "unobserved"), "version": capabilities.get("version", "unobserved"),
