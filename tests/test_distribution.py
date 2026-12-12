@@ -107,6 +107,18 @@ class DistributionTests(unittest.TestCase):
             release.build_release(self.source, self.base / "output", source_only=True)
         self.assertFalse((self.base / "output").exists())
 
+    def test_installer_alias_and_legacy_literal_require_unambiguous_package_version(self):
+        files = release.tracked_blobs(self.source)
+        name = "src/agent_harness/installation.py"
+        alias = b"from . import __version__ as VERSION\n"
+        self.assertEqual(release.version_of(files), VERSION)
+        files[name] = (alias, 0o100644)
+        self.assertEqual(release.version_of(files), VERSION)
+        for invalid in (b'VERSION = "0.0.0"\n', b"from elsewhere import __version__ as VERSION\n",
+                        alias + b'VERSION = "0.0.0"\n', b'"""\n' + alias + b'"""\n'):
+            with self.subTest(source=invalid), self.assertRaises(release.ReleaseError):
+                release.version_of({**files, name: (invalid, 0o100644)})
+
     def test_outdated_native_bundle_and_missing_required_platform_fail_closed(self):
         self.bundle(version="0.0.0")
         with self.assertRaisesRegex(release.ReleaseError, "identity mismatch"):

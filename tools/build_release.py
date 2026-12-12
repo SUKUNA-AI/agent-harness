@@ -7,6 +7,7 @@ This tool neither builds native binaries nor publishes anything.
 from __future__ import annotations
 
 import argparse
+import ast
 from datetime import datetime, timezone
 import gzip
 import hashlib
@@ -128,12 +129,27 @@ def tracked_blobs(root):
     return files
 
 
+def installer_version(source, package):
+    """Resolve the current package alias or a legacy literal without importing the archive."""
+    versions = []
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module is None:
+            versions.extend(package for alias in node.names
+                            if alias.name == "__version__" and alias.asname == "VERSION")
+        elif isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "VERSION"
+                                                  for target in node.targets):
+            versions.append(ast.literal_eval(node.value))
+    if len(versions) != 1 or not isinstance(versions[0], str):
+        raise ValueError("Missing or ambiguous installer version")
+    return versions[0]
+
+
 def version_of(files):
     try:
         project = tomllib.loads(files["pyproject.toml"][0].decode("utf-8"))["project"]["version"]
         package = re.search(r'^__version__\s*=\s*["\']([^"\']+)', files["src/agent_harness/__init__.py"][0].decode("utf-8"), re.M)[1]
-        installer = re.search(r'^VERSION\s*=\s*["\']([^"\']+)', files["src/agent_harness/installation.py"][0].decode("utf-8"), re.M)[1]
-    except (KeyError, TypeError, ValueError, UnicodeError) as error:
+        installer = installer_version(files["src/agent_harness/installation.py"][0].decode("utf-8"), package)
+    except (KeyError, TypeError, ValueError, UnicodeError, SyntaxError) as error:
         raise ReleaseError("Missing or invalid canonical release version") from error
     if project != package or project != installer or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+.][A-Za-z0-9.-]+)?", project):
         raise ReleaseError("Package/project/installer release versions disagree")
