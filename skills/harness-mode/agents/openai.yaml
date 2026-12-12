@@ -1,0 +1,6 @@
+interface:
+  display_name: "Профиль Agent Harness"
+  short_description: "Проверить или выбрать профиль работы проекта"
+  default_prompt: "Покажи через $harness-mode текущий профиль проекта и доступные режимы."
+policy:
+  allow_implicit_invocation: false
