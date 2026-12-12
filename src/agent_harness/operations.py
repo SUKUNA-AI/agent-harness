@@ -79,8 +79,55 @@ def _core(run, action, since, against, offset):
                 requirements=[], review="unknown", reason=state.get("attempt_reason"), state_dir=None)
 
 
-def _review(records, state, plan_digest):
-    if not state["candidate_digest"] or not plan_digest:
+def _automatic_check(store, state, contract, plan_digest):
+    """Match the recorded controller check to the current core verification attempt.
+
+    Core generations can advance independently of model attempts. Never follow
+    an arbitrary core_run path or re-run the controller's workspace checks.
+    """
+    generation = contract.get("mission", {}).get("generation", 1)
+    directory = store.root / ("verification" if generation == 1 else f"verification-mission-{generation}")
+    if not state["core_run"] or Path(state["core_run"]) != directory or not state["candidate_digest"]:
+        return None
+    run = SimpleNamespace(path=directory)
+    try:
+        core = view._state(view._json(run, "state.json"))
+        if _identity(core) != _identity(state) or core.get("candidate_digest") != state["candidate_digest"]:
+            return None
+        attempt = core["current_attempt"]
+        required = {}
+        for check in contract["acceptance"]:
+            if check["kind"] != "command" or not check["required"]:
+                continue
+            key = view._identifier(check["id"])
+            result = view._json(run, f"attempts/{attempt}/checks/{key}/result.json", view.MAX_RESULT_BYTES)
+            if (result.get("status") != "passed" or result.get("attempt_id") != attempt
+                    or result.get("check_id") != key or result.get("candidate_digest") != state["candidate_digest"]
+                    or result.get("contract_digest") != core["contract_digest"] or _identity(result) != _identity(core)
+                    or result.get("digest") != digest({k: v for k, v in result.items() if k != "digest"})):
+                return None
+            required[key] = digest(result)
+        if core != view._json(run, "state.json"):
+            return None
+    except (OSError, HarnessError, ValueError, KeyError, TypeError):
+        return None
+    expected = dict(kind="self_review", schema_version=1, verdict="passed", run_id=state["run_id"],
+                    profile=state["environment"]["model_profile"], plan_digest=plan_digest,
+                    candidate_digest=state["candidate_digest"], contract_digest=state["contract_digest"],
+                    attempt=attempt, required_checks=required)
+    for row in reversed(store.rows):
+        event = row["payload"]
+        if (type(event.get("schema_version")) is int and type(event.get("changed_count")) is int
+                and event["changed_count"] >= 0 and view._sha(event.get("baseline_digest"))
+                and view._sha(event.get("changed_paths_digest"))
+                and event == dict(expected, baseline_digest=event["baseline_digest"],
+                                  changed_paths_digest=event["changed_paths_digest"], changed_count=event["changed_count"])):
+            return digest(event)
+    return None
+
+
+def _review(records, state, plan_digest, self_ref):
+    if not state["candidate_digest"] or not (plan_digest or self_ref):
         return "unknown"
     index = {r["record_id"]: r for r in records}
     for record in reversed(records):
@@ -99,6 +146,8 @@ def _review(records, state, plan_digest):
                 or intent["payload"]["candidate_digest"] != state["candidate_digest"]
                 or any(intent[k] != completion[k] or completion[k] != record[k] for k in
                        ("schema_version", "invocation_id", "node_id", "attempt_id", "plan_digest"))
+                or intent["payload"].get("contract_digest") != state["contract_digest"]
+                or self_ref and any(self_ref not in row["input_refs"] for row in (intent, completion, record))
                 or intent["payload"].get("review_binding") != payload.get("review_binding")):
             return "unknown"
         return payload["verdict"]
@@ -173,13 +222,19 @@ def _managed(run, action, since, against, offset):
             events.append(row)
         if generation == start:
             recording = True
+    plan_digest = digest(plan) if plan else None
+    profiled = state["environment"]["model_profile"] in {"balanced", "quality", "economy"}
+    self_ref = _automatic_check(store, state, contract, plan_digest) if profiled else None
+    verdict = "unknown"
+    if (plan_digest or contract["mode"] == "native") and (not profiled or self_ref):
+        verdict = _review(receipts, state, plan_digest, self_ref)
     if (store.path("recovery-required.yaml").exists() != observed["recovery_required"]
             or read_regular_file(store.path("journal/events.jsonl"), max_bytes=MAX_JOURNAL_BYTES) != store.raw):
         raise HarnessError("Journal changed during inspection")
     return dict(mode="work", current=current, checks=checks, blockers=blockers, previous=previous,
                 events=events[offset:], event_count=len(events), root=state["source_cwd"], state_dir=state["state_dir"],
                 goal=contract["task"]["objective"], requirements=contract.get("mission", {}).get("requirements", []),
-                review=_review(receipts, state, digest(plan) if plan else None), reason=state["reason"])
+                review=verdict, self_ref=self_ref, reason=state["reason"])
 
 
 def _load(directory, action, since=None, against=None, offset=0):
@@ -261,8 +316,12 @@ def inspect_run(directory, action="next", *, since=None, against=None, offset=0,
         selected = pending if action == "next" else sorted(checks, key=lambda row: not row["required"] or row["status"] in {"passed", "satisfied"})
         result["checks"] = dict(**_items(selected), counts=dict(Counter(row["status"] for row in checks)))
         if action in {"inspect", "review", "explain"}:
-            result["review"] = dict(self_review="unknown", recorded_independent_verdict=data["review"],
-                                    artifact_validation="not_checked")
+            result["review"] = dict(self_review="passed" if data.get("self_ref") else "unknown",
+                                    self_review_kind="automatic_check",
+                                    self_review_source="recorded" if data.get("self_ref") else "unknown",
+                                    recorded_independent_verdict=data["review"],
+                                    independent_source="recorded" if data["review"] != "unknown" else "unknown",
+                                    evidence_freshness="not_checked", artifact_validation="not_checked")
         if action == "review":
             result["self_review_checklist"] = ["scope_and_intent", "candidate_and_regressions", "remaining_risks"]
         if action == "explain":

@@ -124,6 +124,64 @@ class OperationTests(unittest.TestCase):
         self.call("replay", "--run-dir", self.path, expected=2)
         self.assertTrue(journal.read_bytes().endswith(b"{"))
 
+    def test_profiled_native_review_records_are_bound_to_core_attempt(self):
+        from agent_harness.managed_review import _publish_verdict_record
+        from agent_harness.runner import run_check
+        from agent_harness.work_contract import legacy_contract
+
+        task = self.base / "native.yaml"
+        dump(task, dict(schema_version=1, mode="native",
+                        task=dict(id="task", objective="check", allowed_write_scopes=["main.py"]),
+                        acceptance=[dict(id="unit", kind="command", required=True,
+                                         argv=[sys.executable, "-B", "-c", "pass"], timeout=10)]))
+        owner = Supervisor.create(task, run_dir=self.path, cwd=self.source, state_dir=self.base / "state")
+        state = owner.state
+        state["environment"]["model_profile"] = "balanced"
+        contract = legacy_contract(owner.contract, cwd=self.source, run_id=state["run_id"],
+                                   attempt=1, deadline=state["deadline"])
+        core = Run.create(self.path / "verification", contract)
+        candidate = core.freeze()["digest"]
+        result = run_check(core, "unit")
+        state.update(core_run=str(core.path), candidate_digest=candidate, attempts_used=1)
+        state["acceptance"][0].update(status="passed", evidence_id="unit:" + candidate)
+        owner._save("profiled native verification")
+        event = dict(kind="self_review", schema_version=1, verdict="passed", run_id=state["run_id"],
+                     profile="balanced", plan_digest=None, candidate_digest=candidate, baseline_digest=candidate,
+                     contract_digest=state["contract_digest"], attempt="attempt-1", changed_paths_digest=digest([]),
+                     changed_count=0, required_checks={"unit": digest(result)})
+        owner.store.append_event(event)
+        receipts = owner.receipts()
+        intent = receipts.intent("@review", "review-1", checkout=self.source, owner="reviewer",
+                                 candidate_digest=candidate, input_refs=[digest(event)])
+        completed = receipts.completion(intent, {"status": "completed", "process_tree_stopped": True})
+        _publish_verdict_record(receipts, {}, intent, completed, candidate, "review",
+                                dict(completion_ref=completed["record_id"], candidate_digest=candidate,
+                                     verdict="approved", findings=[]))
+        before = self.files()
+        with patch("subprocess.run", side_effect=AssertionError):
+            for action in ("review", "inspect", "explain"):
+                report = operations.inspect_run(self.path, action)
+                review = report["review"]
+                self.assertEqual("passed", review["self_review"])
+                self.assertEqual("automatic_check", review["self_review_kind"])
+                self.assertEqual("recorded", review["self_review_source"])
+                self.assertEqual("approved", review["recorded_independent_verdict"])
+                self.assertEqual("recorded", review["independent_source"])
+                self.assertEqual("not_checked", review["evidence_freshness"])
+                self.assertEqual("not_evaluated", report["acceptance"])
+        self.assertEqual(before, self.files())
+        # A revalidation can use identical bytes without another model attempt.
+        core.new_attempt(dict(contract, attempt_id="attempt-2"), reason="revalidate")
+        self.assertEqual(candidate, core.freeze()["digest"])
+        result = run_check(core, "unit")
+        review = operations.inspect_run(self.path, "review")["review"]
+        self.assertEqual("unknown", review["self_review"])
+        self.assertEqual("unknown", review["recorded_independent_verdict"])
+        owner.store.append_event(dict(event, attempt="attempt-2", required_checks={"unit": digest(result)}))
+        review = operations.inspect_run(self.path, "review")["review"]
+        self.assertEqual("passed", review["self_review"])
+        self.assertEqual("unknown", review["recorded_independent_verdict"])
+
     def test_mcp_no_paths_or_invented_counts(self):
         run = self.core()
         reader = RunMetadataStore(self.base)
