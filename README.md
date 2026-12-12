@@ -12,8 +12,6 @@ python tools/harness.py recipe fix "Исправить пустой диапаз
 
 Последняя команда выводит предварительный план. Замените `recipe` на `task` для управляемого запуска из чистого корня Git. Файлы останутся в отдельной рабочей копии. Команда `mode economy` сохраняет выбор Sol для следующих запусков этого проекта. Текущий чат продолжает работать с ранее выбранной моделью.
 
-Для установки выберите архив своей платформы или общий ZIP. Тесты Harness, контрольные примеры и инструменты сборки остаются в Git и CI. Для разработки и пересборки Rust нужен полный клон репозитория. Архив исходников Git исключает эти каталоги.
-
 ## Что входит
 
 | Возможность | Как использовать |
@@ -98,7 +96,7 @@ Git clone и автоматический GitHub «Source code ZIP» содер�
 готовых бинарников. Для сборки helper из Git нужны Rust **1.90.0**, Cargo и
 C toolchain; при использовании готового bundle они не нужны.
 
-Для 1.8.0 выберите сборку под вашу платформу или общий ZIP с обеими платформами. Все пользовательские архивы исключают тесты Harness и инструменты разработки. Для работы над самим Harness и запуска его тестов используйте клон Git. Сравните контрольную сумму с `SHA256SUMS` командой `sha256sum agent-harness-1.8.0.zip` в Linux или `Get-FileHash .\agent-harness-1.8.0.zip -Algorithm SHA256` в PowerShell.
+Для 1.8.0 выберите сборку под вашу платформу или общий ZIP с обеими платформами. Все пользовательские архивы исключают тесты Harness и инструменты разработки. Для разработки и пересборки Rust нужен полный клон Git. В автоматический архив исходников Git не попадают тесты, контрольные примеры, Rust и инструменты сборки. Сравните контрольную сумму с `SHA256SUMS` командой `sha256sum agent-harness-1.8.0.zip` в Linux или `Get-FileHash .\agent-harness-1.8.0.zip -Algorithm SHA256` в PowerShell.
 Распакуйте пакет **в постоянный каталог**: профиль будет ссылаться на его файлы.
 Состав, source revision и проверки указаны в `release-manifest.json` и
 `VERIFICATION.json`. Не подменяйте бинарник bundle файлом от другой версии.
@@ -322,19 +320,9 @@ source digest и binary hash должны совпадать.
 
 ## Разработка и подробная документация
 
-```bash
-python tools/release_check.py
-python tools/run_tests.py
-cargo test --release --manifest-path native/Cargo.toml --locked
-python tools/build_native.py
-python tools/check_native.py
-python tools/build_release.py --output-dir /absolute/release-output
-```
-
-Сборщик требует чистый committed candidate и проверенные bundles. Полный ZIP
-проверяется после извлечения; isolated install/verify/reinstall/rollback не
-подменяют реальную проверку клиентского профиля или model benchmark. Результаты
-и ограничения конкретного выпуска находятся в его `VERIFICATION.json`.
+[Проверки для разработчиков](docs/DEVELOPMENT_RU.md) выполняются в полном клоне.
+В CI проверяется состав поставок. Результаты и ограничения конкретной сборки
+указаны в файле `VERIFICATION.json` рядом с архивами.
 
 [CLI](docs/CLI_REFERENCE_RU.md) · [Архитектура](docs/ARCHITECTURE_RU.md) ·
 [Схемы SVG/draw.io](docs/diagrams/README.md) · [Приёмка](docs/ACCEPTANCE.md) ·
