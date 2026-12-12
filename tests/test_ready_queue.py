@@ -14,10 +14,10 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agent_harness.core import HarnessError, digest
 from agent_harness.failure_policy import classify, repair_decision
-from agent_harness.managed_execution import (_check_backends, _run_ready, _restore_unused_attempt,
+from agent_harness.managed_execution import (_check_backends, _run_ready, _restore_unused_attempt, _worker,
                                               _suppression_path, _pending_integration)
 from agent_harness.managed_review import _review_plan, _self_review, _validate_subject, InvalidRawVerdict
-from agent_harness.agent_lifecycle import completion_inputs
+from agent_harness.agent_lifecycle import GlobalSlots, SlotCapacityUnavailable, completion_inputs
 from agent_harness.execution import ProfileExecution
 from agent_harness import plan_quality
 import test_plan_quality_creation as creation
@@ -41,6 +41,33 @@ class ReadyQueueTests(unittest.TestCase):
             "mode": "managed", "budgets": {"max_concurrent_managed_agents": 2, "max_wall_seconds": 300},
             "acceptance": [{"id": "combined", "kind": "command", "required": True,
                             "argv": [sys.executable, "-V"], "timeout": 5}]})
+
+    def test_worker_slot_refusal_does_not_consume_the_only_attempt(self):
+        owner = self.supervisor
+        owner.contract = self.contract
+        owner.path = self.root
+        source = self.root / "source"
+        source.mkdir()
+        deadline = "2099-01-01T00:00:00+00:00"
+        owner.state.update(schema_version=2, source_cwd=str(source), deadline=deadline,
+                           contract_digest=digest(owner.contract))
+        owner.receipts = lambda: SimpleNamespace()
+        owner._adapter = lambda: SimpleNamespace()
+        owner.repository_identity = lambda: "project"
+        owner.remaining = lambda: 60
+        item = self.plan["tasks"][0]
+        item["max_attempts"] = 1
+        agent = dict(attempts_used=0, status="prepared", deadline=deadline,
+                     thread_id=None, dependency_vector=[], attempt_id="slow-0")
+        trees = SimpleNamespace(validate=lambda *args, **kwargs: None)
+        with patch.object(GlobalSlots, "acquire", side_effect=SlotCapacityUnavailable("busy")) as lease:
+            for _ in range(2):
+                with self.assertRaises(SlotCapacityUnavailable):
+                    _worker(owner, self.plan, trees, {}, {"slow": agent}, item,
+                            dict(path=str(source), base_revision="base"),
+                            dict(completions={}, intents={}), lambda: self.fail("admitted"))
+                self.assertEqual((agent["status"], agent["attempts_used"]), ("prepared", 0))
+            self.assertEqual(lease.call_count, 2)
 
     def test_only_a_proven_unused_worker_attempt_can_be_restored(self):
         agent = dict(id="left", status="spawned", attempts_used=1, attempt_id="left-1",
@@ -101,7 +128,11 @@ class ReadyQueueTests(unittest.TestCase):
         verdict.update(schema_version=2, requirements=deepcopy(proof), unrepresented_requirements=[])
         _validate_subject(self.supervisor, verdict, None)
         verdict["requirements"][0]["evidence_ids"] = ["foreign"]
-        with self.assertRaisesRegex(HarnessError, "unknown or empty"):
+        with self.assertRaisesRegex(InvalidRawVerdict, "cite all passed checks"):
+            _validate_subject(self.supervisor, verdict, None)
+        verdict["requirements"] = deepcopy(proof)
+        proof[0]["status"] = "pending"
+        with self.assertRaisesRegex(InvalidRawVerdict, "cite all passed checks"):
             _validate_subject(self.supervisor, verdict, None)
 
     def test_only_exact_verified_catalog_may_extend_completion_inputs(self):

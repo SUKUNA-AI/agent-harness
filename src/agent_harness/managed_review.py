@@ -320,8 +320,15 @@ def _validate_subject(supervisor, verdict, binding):
         if verdict["schema_version"] != 2 or len(actual) != len(set(actual)) or set(actual) != expected:
             raise HarnessError("Final review requirement coverage is missing or ambiguous")
         proof = supervisor.plan_progress().get("requirements") or []
-        if supervisor.contract["mode"] == "native" and {r["id"] for r in proof} != expected:
-            raise InvalidRawVerdict("native requirement evidence is incomplete")
+        if supervisor.contract["mode"] == "native":
+            proven = {r["id"]: r for r in proof}
+            if len(proven) != len(proof) or set(proven) != expected:
+                raise InvalidRawVerdict("native requirement evidence is incomplete")
+            for row in rows:
+                source = proven[row["id"]]
+                if row["status"] == "accepted" and (source["status"] != "accepted"
+                        or set(row["evidence_ids"]) != set(source["evidence_ids"])):
+                    raise InvalidRawVerdict("native approval must cite all passed checks for the requirement")
         allowed = {row["id"]: set(row["evidence_ids"]) for row in proof}
         if any(not row["evidence_ids"] or not set(row["evidence_ids"]) <= allowed.get(row["id"], set()) for row in rows if row["status"] == "accepted"):
             raise HarnessError("Final review cites unknown or empty coverage evidence")
