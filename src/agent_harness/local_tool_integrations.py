@@ -38,14 +38,16 @@ SERENA_READ_TOOLS = ("find_symbol", "find_referencing_symbols", "get_symbols_ove
 CONTEXT7_READ_TOOLS = ("resolve-library-id", "query-docs")
 
 
-def installed_tool_digest(executable):
+def installed_tool_digest(executable, *, node=None):
     """Fingerprint the launcher and installed code, excluding mutable bytecode.
 
     Isolated venv packages hold the implementation and native parser libraries;
     hashing only a console-script launcher would miss their in-place changes.
     File contents are never persisted, only a bounded aggregate identity.
     """
-    binary = Path(shutil.which(executable) or executable)
+    binary = Path(executable)
+    if not binary.is_absolute():
+        binary = Path(shutil.which(executable) or executable)
     binary = binary.resolve(strict=True)
     prefix = binary.parent.parent if binary.parent.name in {"bin", "Scripts"} else binary.parent
     roots = [*prefix.glob("lib/python*/site-packages"), prefix / "Lib/site-packages"]
@@ -60,8 +62,8 @@ def installed_tool_digest(executable):
         interpreter = Path(os.fsdecode(first[2:].split()[0]))
         if interpreter.is_file():
             paths.append(interpreter.resolve(strict=True))
-    if node_modules is not None:
-        node = shutil.which("node")
+    if node_modules is not None or node is not None:
+        node = node or shutil.which("node")
         if node is None:
             raise HarnessError("NODE_NOT_AVAILABLE")
         paths.append(Path(node).resolve(strict=True))
@@ -298,24 +300,40 @@ def serena_stdio_argv(root, cache, *, executable="serena", python_lsp=None):
     return command
 
 
+def _context7_binding(executable):
+    # For explicit JS entrypoints Node executes the script. A PATH/PATHEXT
+    # search could instead select server.mjs.exe or reject a non-executable file.
+    extensions = {".js", ".mjs", ".cjs"}
+    path = Path(executable)
+    if path.is_absolute() and path.suffix.lower() in extensions:
+        native = path if path.is_file() else None
+    else:
+        native = shutil.which(executable)
+    if native is None:
+        return None
+    binary = Path(native).resolve(strict=True)
+    command = [str(binary)]
+    node = None
+    if binary.suffix.lower() in extensions:
+        node = shutil.which("node")
+        if node is None:
+            raise HarnessError("NODE_NOT_AVAILABLE")
+        node = str(Path(node).resolve(strict=True))
+        command.insert(0, node)
+    return command, installed_tool_digest(binary, node=node)
+
+
 def prepare_context7(root, cache, *, executable="context7-mcp", timeout=15, expected_implementation=None):
     """Original anonymous stdio server with no ambient Node hooks or auth."""
     timeout = _timeout(timeout)
     root, cache = _outside(root, cache)
-    native = shutil.which(executable)
-    if native is None:
+    binding = _context7_binding(executable)
+    if binding is None:
         raise HarnessError("CONTEXT7_NOT_AVAILABLE")
-    binary = Path(native).resolve(strict=True)
-    implementation = installed_tool_digest(str(binary))
+    command, implementation = binding
     if expected_implementation is not None and implementation != expected_implementation:
         raise HarnessError("CONTEXT7_IMPLEMENTATION_DRIFT")
     env = _private_env(cache)
-    command = [str(binary)]
-    if binary.suffix in {".js", ".mjs", ".cjs"}:
-        node = shutil.which("node")
-        if node is None:
-            raise HarnessError("NODE_NOT_AVAILABLE")
-        command = [str(Path(node).resolve(strict=True)), str(binary)]
     version = _contained_capture([*command, "--version"], cwd=str(root), env=env, timeout=timeout)
     text = version.stdout.decode("utf-8", errors="replace").strip()
     if version.returncode or re.search(r"\b4\.6\.0\b", text) is None:
@@ -328,11 +346,11 @@ def prepare_context7(root, cache, *, executable="context7-mcp", timeout=15, expe
 
 
 def context7_stdio_argv(root, cache, *, executable="context7-mcp"):
-    native = shutil.which(executable)
+    binding = _context7_binding(executable)
     command = [sys.executable, "-I", str(Path(__file__).resolve()), "context7-stdio", "--executable",
-               str(Path(native).resolve()) if native else executable, "--project", str(root), "--cache-root", str(cache)]
-    if native is not None:
-        command.extend(["--implementation-digest", installed_tool_digest(native)])
+               binding[0][-1] if binding else executable, "--project", str(root), "--cache-root", str(cache)]
+    if binding is not None:
+        command.extend(["--implementation-digest", binding[1]])
     return command
 
 

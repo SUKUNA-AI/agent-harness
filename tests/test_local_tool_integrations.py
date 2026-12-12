@@ -95,6 +95,30 @@ class LocalToolIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(HarnessError, "IMPLEMENTATION_DRIFT"):
             prepare_context7(self.source, self.root / "context7", executable=exe, expected_implementation=invocation["implementation_digest"])
 
+    @unittest.skipUnless(shutil.which("node"), "Node required for JavaScript stdio fixture")
+    def test_explicit_context7_script_runs_with_spaces_without_pathext_or_shebang(self):
+        for suffix in (".mjs", ".cjs"):
+            with self.subTest(suffix=suffix):
+                script = self.root / ("fixture server" + suffix)
+                script.write_text("""
+if (process.argv.includes('--version')) console.log('4.6.0');
+else if (process.argv.includes('--help')) console.log('--transport');
+else { console.log(JSON.stringify(process.argv.slice(2))); process.exitCode = 19; }
+""", encoding="utf-8")
+                # A PATHEXT search must not substitute a different executable.
+                script.with_suffix(suffix + ".exe").write_bytes(b"not an executable")
+                cache = self.root / ("cache" + suffix)
+                argv = context7_stdio_argv(self.source, cache, executable=str(script))
+                self.assertEqual(argv[argv.index("--executable") + 1], str(script.resolve()))
+                self.assertIn("--implementation-digest", argv)
+                result = subprocess.run(argv, cwd=self.source, input=b"", capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 19, result.stderr.decode(errors="replace"))
+                self.assertEqual(json.loads(result.stdout), ["--transport", "stdio"])
+                script.write_text("process.exitCode = 0", encoding="utf-8")
+                with self.assertRaisesRegex(HarnessError, "IMPLEMENTATION_DRIFT"):
+                    prepare_context7(self.source, cache, executable=str(script),
+                        expected_implementation=argv[argv.index("--implementation-digest") + 1])
+
     def test_outer_python_launchers_ignore_environment_before_importing_helper(self):
         poison = self.root / "startup-modules";poison.mkdir()
         marker = self.root / "startup-marker"
