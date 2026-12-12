@@ -37,7 +37,7 @@ def classify(value):
         category = "unknown_outcome"
     elif status in {"cancelled", "timed_out", "timeout", "budget_exhausted"}:
         category = "timeout" if status != "cancelled" else "cancelled"
-    elif status == "missing_dependency" or re.search(r"not found|missing.*(?:tool|dependency)|no space left|disk full", text, re.I):
+    elif status == "missing_dependency" or re.search(r"invalid_json_schema|invalid schema for response_format|not found|missing.*(?:tool|dependency)|no space left|disk full", text, re.I):
         category = "environment"
     elif re.search(r"permission denied|access.*denied|approval|sandbox.*(?:denied|refus)", text, re.I):
         category = "permission"

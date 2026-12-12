@@ -188,8 +188,8 @@ def _publish_verdict_record(receipts, receipt_index, intent, completion, candida
 
 def _self_review(supervisor, run, candidate_digest, plan_digest, *, publish=False):
     """Controller checks on the final bytes, separately from the fresh reviewer."""
-    from .model_profiles import active
-    profile = active(supervisor)
+    from .model_profiles import review_profile
+    profile = review_profile(supervisor)
     if not profile:
         return None
     from .core import changed_paths, read_json, scope_errors
@@ -240,8 +240,8 @@ def evidence_errors(supervisor, candidate_digest):
     if not reviews:
         return ["final-review receipt missing"]
     try:
-        from .model_profiles import active
-        if active(supervisor):
+        from .model_profiles import review_profile
+        if review_profile(supervisor):
             ref = _self_review(supervisor, supervisor._core(), candidate_digest, plan_digest)
             if ref not in reviews[-1]["input_refs"]:
                 return ["SELF_REVIEW: independent review does not cover this attempt"]
@@ -338,8 +338,8 @@ def _validate_subject(supervisor, verdict, binding):
 
 
 def _independent(supervisor, records, completion):
-    from .model_profiles import active
-    if supervisor is None or not active(supervisor):
+    from .model_profiles import review_profile
+    if supervisor is None or not review_profile(supervisor):
         return True
     thread = completion["payload"].get("thread_id")
     return bool(thread) and all(row["payload"].get("thread_id") != thread

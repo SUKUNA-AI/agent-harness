@@ -106,14 +106,20 @@ class Supervisor:
     @classmethod
     def create(cls, contract_path, *, run_dir, cwd, adapter=None, state_dir=None, max_planning_rounds=None, model_profile=None):
         contract = load_contract(contract_path)
-        if model_profile is not None:
-            from .model_profiles import routes
+        from .model_profiles import EXTERNAL, routes
+        if model_profile == EXTERNAL:
+            if contract["mode"] == "native":
+                raise HarnessError("External reviewers require managed execution")
+        elif model_profile is not None:
             routes(model_profile)
         if max_planning_rounds is not None and (contract["schema_version"] != 2 or contract["mode"] != "managed"):
             raise HarnessError("Planning round policy requires a new managed contract v2 run")
         cwd = canonical_directory(cwd)
         if not cwd.is_dir() or cwd.is_symlink():
             raise HarnessError("Work cwd must be an existing ordinary directory")
+        if model_profile and contract["mode"] == "managed":
+            from .work_contract import require_checkout_root
+            require_checkout_root(cwd)
         path = canonical_directory(run_dir)
         if path == cwd or cwd in path.parents:
             raise HarnessError("Private run must be outside the source workspace")
@@ -954,7 +960,7 @@ class Supervisor:
                 except (HarnessError, OSError, ValueError) as error:
                     self.transition("BLOCKED_ENVIRONMENT", str(error))
                     return self.write_report()
-            else:
+            elif self.state["environment"]["model_profile"] == "inherited_installed_config":
                 self.state["environment"]["model_profile"] = json.dumps(
                     {"observation": "installed_config_projection", "settings": capabilities.get("configured_settings", {})},
                     ensure_ascii=False, separators=(",", ":"))

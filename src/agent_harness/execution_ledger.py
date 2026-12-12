@@ -231,11 +231,13 @@ def sanitized(value, *, diagnostic_path_roots=()):
     return value
 
 
-def repository_identity(root):
+def repository_identity(root, *, require_git=False):
     """Local identity includes canonical repository path; no cross-repo leakage."""
     from .core import _git
     root = _root(root)
     common = _git(root, "rev-parse", "--git-common-dir")
+    if require_git and not common:
+        raise HarnessError("Cannot determine Git project identity for the saved model profile")
     if common:
         location = Path(os.fsdecode(common).strip())
         root = (root / location).resolve() if not location.is_absolute() else location.resolve()

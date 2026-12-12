@@ -27,6 +27,14 @@ def routes(profile):
             for role, (model, effort) in zip(ROLES, PROFILES[profile], strict=True)}
 
 
+EXTERNAL = "explicit_external_backend"
+
+
+def review_profile(supervisor):
+    value = (supervisor.state or {}).get("environment", {}).get("model_profile")
+    return value if value == EXTERNAL else active(supervisor)
+
+
 def active(supervisor):
     value = (supervisor.state or {}).get("environment", {}).get("model_profile")
     return value if value in PROFILES else None
@@ -63,7 +71,8 @@ def observe(adapter, options, result):
 def _paths(root, state):
     base = canonical_directory(state) / "model-profiles"
     from .execution_ledger import repository_identity
-    key = repository_identity(canonical_directory(root))
+    root = canonical_directory(root)
+    key = repository_identity(root, require_git=any((p / ".git").exists() for p in (root, *root.parents)))
     return base / (key + ".json"), base / "default.json"
 
 
@@ -114,12 +123,19 @@ def dispatch(argv):
                 recent.append(row)
                 reroutes += row["reroutes"]
                 unknown += row["effective"] is None
+            accounting = supervisor.receipts().reconcile_usage()
             metrics = supervisor.state["metrics"]
+            cached = [c["payload"].get("cached_input_tokens") for c in accounting["completions"].values()
+                      if c["payload"]["dispatch_state"] != "not_dispatched_proven"]
+            identified = metrics.get("model_invocations") == len(files) and not unknown
+            charged = metrics.get("coverage_status") == "complete" and not metrics.get("missing_usage_turns")
+            cached_total = sum(cached) if cached and all(type(n) is int for n in cached) else None
             result = dict(profile=active(supervisor), observed=len(files), calls=list(recent),
                           reroutes=reroutes, effective_unknown=unknown,
-                          complete=metrics.get("model_invocations") == len(files) and not unknown,
+                          complete=identified and charged, usage_complete=charged, model_identity_complete=identified,
                           totals={k: metrics.get(k) for k in ("input_tokens", "cached_input_tokens",
                               "output_tokens", "model_invocations", "missing_usage_turns", "cost")})
+            result["totals"]["cached_input_tokens"] = cached_total
             while len(canonical(result)) > 3970 and result["calls"]:
                 result["calls"].pop(0)
             result["omitted"] = len(files) - len(result["calls"])

@@ -151,7 +151,8 @@ def dispatch(argv):
                 from .work_contract import load_contract
                 contract = load_contract(args.contract)
                 if any(contract.get(k, {}).get("backend") == "opencode" for k in ("execution", "review_execution")):
-                    profile = None  # An explicit external backend predates Codex profile defaults.
+                    from .model_profiles import EXTERNAL
+                    profile = EXTERNAL
             auto_clean(state_dir)
             supervisor = Supervisor.create(args.contract, model_profile=profile, run_dir=run_dir, cwd=args.cwd,
                                            state_dir=state_dir, adapter=_adapter(args.codex),

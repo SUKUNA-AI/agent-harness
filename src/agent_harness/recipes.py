@@ -64,6 +64,15 @@ def compile_task(args):
         raise HarnessError("Provide explicit --write scopes for edits only")
     checks = _checks(args, root)
     revision = source_revision(root)
+    if revision != "non-git":
+        from .work_contract import require_checkout_root
+        require_checkout_root(root)
+    if args.against:
+        if args.recipe != "review" or revision == "non-git":
+            raise HarnessError("--against requires a review recipe in Git")
+        from .agent_lifecycle import git
+        base = git(root, "rev-parse", "--verify", "--end-of-options", args.against+"^{commit}").decode("ascii").strip()
+        guidance += f" Compare commit {base} with HEAD {revision}."
     additional = {"whitespace": ["git", "diff", "--check", "HEAD"]} if revision != "non-git" else {}
     context = {"objective": args.objective, "recipe": args.recipe, "scopes": args.write,
                "checks": list(checks), "additional": list(additional), "read_only": read_only}
@@ -126,6 +135,7 @@ def dispatch(argv):
     p.add_argument("--run-dir", type=Path)
     p.add_argument("--write", action="append", default=[], metavar="PATH")
     p.add_argument("--check", action="append", default=[], metavar="ARGV_JSON")
+    p.add_argument("--against", help="Base revision for review of a committed change")
     p.add_argument("--policy", type=Path, help="Explicit bounded Lua decision file")
     p.add_argument("--model-profile", choices=tuple(PROFILES))
     p.add_argument("--seconds", type=int, default=3600)
@@ -141,7 +151,7 @@ def dispatch(argv):
             target = "specialist"
         write_json(dict(recipe=args.recipe, mode="preview", profile=profile, worker=routes(profile)[target],
                         scope=args.write, checks=contract["acceptance"], budgets=contract["budgets"],
-                        hints=hints, fresh_review=True), max_bytes=4096)
+                        hints=hints, fresh_review=True, requires_clean_git_root=True), max_bytes=4096)
         return 0
     from .cache_gc import store, auto_clean
     from .strict_yaml import dumps

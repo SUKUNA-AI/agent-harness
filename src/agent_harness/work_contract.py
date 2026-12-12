@@ -155,6 +155,14 @@ def legacy_contract(contract, *, cwd, run_id, attempt, deadline, source_cwd=None
     return value
 
 
+def require_checkout_root(cwd):
+    # git worktree add always materializes the entire checkout. A nested cwd
+    # would silently retarget relative write scopes and acceptance commands.
+    from .agent_lifecycle import git
+    if git(cwd, "rev-parse", "--show-prefix").rstrip(b"\r\n"):
+        raise HarnessError("Managed tasks require the Git checkout root")
+
+
 def source_revision(cwd):
     import subprocess
     result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True,

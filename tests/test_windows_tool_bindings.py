@@ -77,7 +77,7 @@ class PrivateToolBindingsTests(unittest.TestCase):
             script.write_text("changed")
             second = local._python_lsp_binding([str(Path(sys.executable).resolve(strict=True)), str(script)])
             self.assertNotEqual(first, second)
-            for argv in (["relative.js"], [sys.executable, "--eval"], [str(root / "server.cmd")], []):
+            for argv in (["relative.js"], [str(Path(sys.executable).resolve(strict=True)), "--eval"], [str(root / "server.cmd")], []):
                 with self.subTest(argv=argv), self.assertRaises((HarnessError, OSError)):
                     local._python_lsp_binding(argv)
 

@@ -50,9 +50,14 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(profiles.resolve(sub, self.state, "quality"), ("quality", "command"))
         self.assertEqual(profiles.resolve(self.root, self.state), ("quality", "global"))
         self.assertEqual(set(p.name for p in self.project.iterdir()), {".git", "src"})
+        from agent_harness.work_contract import require_checkout_root
+        with self.assertRaisesRegex(HarnessError, "checkout root"):
+            require_checkout_root(sub)
+        with patch("agent_harness.core._git", return_value=None), self.assertRaises(HarnessError):
+            profiles.resolve(sub, self.state)
 
     def test_bound_route_does_not_mutate_adapter_or_inherit_ultra(self):
-        base = CodexAdapter()
+        base = CodexAdapter((sys.executable,))
         for profile in profiles.PROFILES:
             self.sup.state["environment"]["model_profile"] = profile
             for role in profiles.ROLES:
@@ -84,11 +89,14 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(_independent(self.sup, rows, dict(payload={"thread_id": name})), name == "review")
 
     def test_reroute_observation_does_not_change_requested_policy(self):
-        adapter, effort = profiles.route(self.sup, CodexAdapter(), "reviewer")
+        adapter, effort = profiles.route(self.sup, CodexAdapter((sys.executable,)), "reviewer")
         profiles.observe(adapter, {"reasoning_effort": effort}, {"status": "completed", "model_reroutes": [{}],
             "effective_model": profiles.ASTRA, "usage": {"input_tokens": 2, "output_tokens": 3}})
-        with patch.object(Supervisor, "load", lambda s: setattr(s, "state", dict(self.sup.state, metrics={"model_invocations": 1}))):
+        metrics = {"model_invocations": 1, "coverage_status": "partial", "missing_usage_turns": 1}
+        with patch.object(Supervisor, "load", lambda s: setattr(s, "state", dict(self.sup.state, metrics=metrics))), \
+                patch.object(Supervisor, "receipts", return_value=SimpleNamespace(reconcile_usage=lambda: {"completions": {}})):
             row = self.cli("usage", "--run-dir", str(self.root))
+        self.assertFalse(row["complete"])
         self.assertEqual(row["reroutes"], 1)
         self.assertEqual(row["calls"][0]["requested"], profiles.SOL)
         self.assertEqual(row["calls"][0]["effective"], profiles.ASTRA)
@@ -117,6 +125,36 @@ class ProfileTests(unittest.TestCase):
             self.assertTrue(row["checks"][0]["required"])
             data["checks"] = ["new-command"]
             self.cli(*args, code=2)
+
+    def test_output_schema_projection_keeps_local_validation_and_types_every_field(self):
+        from agent_harness.task_packets import schema_file, _strict_output, _wire_options
+        from agent_harness.strict_yaml import _schema
+        from agent_harness.failure_policy import classify
+        sup = Supervisor(self.root)
+        sup.state, sup.contract = self.sup.state, {}
+        def typed(node):
+            self.assertIn("type", node)
+            if node["type"] == "object":
+                self.assertEqual(set(node["required"]), set(node["properties"]))
+                self.assertFalse(node["additionalProperties"])
+                for child in node["properties"].values():
+                    typed(child)
+            elif node["type"] == "array":
+                typed(node["items"])
+        adapter = SimpleNamespace(harness_route=(self.root, "economy", "reviewer"))
+        for name, versions in (("agent-plan", (1, 2)), ("managed-review", (1, 2, 3))):
+            for version in versions:
+                local = Path(schema_file(sup, name + ".schema.json", version))
+                original = local.read_bytes()
+                options = {"output_schema": str(local)}
+                _wire_options(adapter, options)
+                wire = json.loads(Path(options["output_schema"]).read_bytes())
+                typed(wire)
+                self.assertEqual(wire["properties"]["schema_version"], {"type":"integer", "enum":[version]})
+                self.assertEqual(local.read_bytes(), original)
+        typed(_strict_output(_schema("plan-quality-assessment.v1.schema.json")))
+        failure = classify({"status": "failed", "error": "HTTP 400 invalid_json_schema"})
+        self.assertFalse(failure["repairable"])
 
     def test_batch_hash_bounds_and_order(self):
         files = [self.project / "a", self.project / "пример"]
