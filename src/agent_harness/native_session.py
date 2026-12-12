@@ -18,7 +18,7 @@ from .file_io import ParentDirectory, read_regular_file
 from .memory import Memory, SHORT_SCHEMA
 from .strict_yaml import load, dump
 from .output import write_json, write_utf8, json_bytes
-from .checkpoint_index import CheckpointIndex, settings as context_settings
+from .checkpoint_index import CheckpointIndex, empty_bootstrap, settings as context_settings
 from .receipt_identity import IDENTITY_PROPERTIES, IDENTITY_REQUIRED, envelope, input_ref, seal, verify_record
 
 SESSION_ID = re.compile(r"native-[0-9a-f]{32}\Z")
@@ -180,7 +180,10 @@ def checkpoint_observation(memory, row, path, current):
         and row["provenance"].get("snapshot_id") == current["snapshot_id"])
     evidence_usable = evidence in {"current", "needs_revalidation"} if bounded else evidence == "current"
     usable = (context_current if bounded else source == "valid") and (not row.get("evidence_ids") or evidence_usable)
-    payload = {"checkpoint": row["checkpoint"],
+    checkpoint = row["checkpoint"]
+    if checkpoint == "started" and row.get("goal"):
+        checkpoint = "Goal recorded: " + row["goal"][:480]
+    payload = {"checkpoint": checkpoint,
         "next_step": row["next_step"], "goal_generation": row.get("goal_generation", 1),
         "source_validity": "unverified" if bounded else "current" if source == "valid" else "changed",
         "evidence_validity": evidence, "verification_level": "observation"}
@@ -325,7 +328,7 @@ def session_packet(state, *, root=None, goal=None, session=None, note=None,
                         raise HarnessError("Own checkpoint digest/committed generation mismatch")
             except (OSError, ValueError, HarnessError) as exc:
                 raise HarnessError("OWN_CHECKPOINT_CORRUPT: recovery blocked") from exc
-            if note is None:
+            if note is None and not empty_bootstrap(row):
                 previous.append(checkpoint_observation(memory, row, own_checkpoint, current))
         elif existed:
             raise HarnessError("OWN_CHECKPOINT_MISSING: recovery blocked")
@@ -370,7 +373,8 @@ def session_packet(state, *, root=None, goal=None, session=None, note=None,
         probe = {"session": session, "root": str(root), "evidence": str(directory / ("packet-" + "f" * 32 + ".json")),
                  "packet": {"required": {"goal_generation": generation}}}
         json_bytes(probe, max_bytes=max_bytes)
-        recall = memory.recall(goal, current, top_k=3, max_bytes=4096, optional=True)
+        recall = (memory.bootstrap(goal, current) if lifecycle_source and not operation_id
+                  else memory.recall(goal, current, top_k=3, max_bytes=4096, optional=True))
         inform = ledger.inform(current, max_bytes=4096)
         pending_checkpoint = None
         if expected_generation is not None and own_checkpoint.exists() and note is None:
@@ -518,6 +522,44 @@ def hook_packet(state, event, *, max_bytes=4096):
                           lifecycle_source=event["source"], max_bytes=max_bytes)
 
 
+def event_hook(state, event):
+    """Passive event delivery. Only real activity produces an automatic note."""
+    from .native_observability import EVENT_HOOKS, checkpoint_activity, observe
+    if not isinstance(event, dict) or event.get("hook_event_name") not in EVENT_HOOKS:
+        raise HarnessError("UNSUPPORTED_NATIVE_EVENT")
+    receipt = observe(state, event)
+    name = event["hook_event_name"]
+    if name not in {"Stop", "SubagentStop", "PreCompact", "PostCompact", "SessionEnd"}:
+        return receipt
+    if name == "SubagentStop" and not event.get("agent_id"):
+        return receipt
+    root = Path(event["cwd"]).resolve(strict=True)
+    project = repository_identity(root)
+    activity = checkpoint_activity(state, project, receipt["record_id"])
+    if activity is None:
+        return receipt
+    trigger, request, scope = activity
+    current = current_provenance(root)
+    outcome = request["outcome"]
+    model = request.get("model", "unknown")
+    revision = current["revision"][:12]
+    summary = (f"{name} at {revision}. Last observed model request ({model}) {outcome}. "
+               f"Receipt {request['record_id']}. Task result unverified.")
+    next_step = ("Check the interrupted attempt and working tree before retrying."
+                 if outcome in {"failed", "cancelled"} else
+                 "Check changes and current verification evidence before continuing.")
+    # Keep one derived note per checkout/session/agent. Its namespace is distinct
+    # from manual native checkpoints and can never become their recovery anchor.
+    memory = Memory(Path(state) / "memory", project, enabled=True)
+    row = memory.update_short_term({"schema_version": 1, "id": "auto-" + scope[:32],
+        "repository_identity": project, "goal": "Review observed native activity", "goal_origin": "automatic",
+        "checkpoint": summary, "active_task": name, "next_step": next_step, "constraints": SESSION_CONSTRAINTS,
+        "failures": [outcome] if outcome in {"failed", "cancelled"} else [], "important_files": [],
+        "session_id": None, "attempts_used": 0, "tokens_reported": None, "evidence_ids": [],
+        "observation_generation": trigger["generation"], "updated_at": trigger["created_at"], "provenance": current})
+    return {**receipt, "automatic_checkpoint": row["id"]}
+
+
 def hook_output(value, *, max_bytes):
     """Encode the complete consumer envelope once; never rerun bootstrap to fit."""
     def encode(context):
@@ -589,11 +631,20 @@ def main(argv=None):
     config.add_argument("--memory-scan", help="Strict JSON object with optional recall limits")
     config.add_argument("--expected-generation", type=int)
     actions.add_parser("hook")
+    actions.add_parser("event-hook", help="Passive native event observer, reads JSON stdin")
     args = parser.parse_args(argv)
     try:
         if not 2048 <= args.max_bytes <= 65536:
             raise HarnessError("BUDGET_TOO_SMALL: session transport budget must be 2048..65536")
         state = args.state or runtime_state()
+        if args.action == "event-hook":
+            from .validation import _json_report
+            raw = sys.stdin.buffer.read(65537)
+            if len(raw) > 65536:
+                raise HarnessError("Hook input exceeds 65536 bytes")
+            event_hook(state, _json_report(raw))
+            write_json({}, max_bytes=args.max_bytes)
+            return 0
         if args.action == "context-config":
             from .checkpoint_index import settings, configure
             from .validation import _json_report
@@ -665,7 +716,11 @@ def main(argv=None):
     except BrokenPipeError:
         # The operation receipt, when requested, survives failed stdout delivery.
         return 2
-    except (OSError, ValueError, KeyError, RuntimeError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError) as error:
+        if args.action == "event-hook":
+            # Never ask Stop/PreCompact to block or feed errors back to the model.
+            print("Native observation unavailable", file=sys.stderr)
+            return 1
         if (args.action == "hook" and 2048 <= args.max_bytes <= 65536 and isinstance(error, HarnessError)
                 and str(error).startswith(("AMBIGUOUS_", "OWN_", "BUDGET_TOO_SMALL"))):
             budget = str(error).startswith("BUDGET_TOO_SMALL")

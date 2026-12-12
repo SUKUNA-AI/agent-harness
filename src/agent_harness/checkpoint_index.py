@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 import time
 
-from .core import HarnessError, digest
+from .core import HarnessError, canonical, digest
 from .execution_ledger import HASH, ID, IDENTIFIER, SHORT, object_schema, safe_private, sanitized
 from .file_io import read_regular_file
 from .strict_yaml import dump, load, loads, validate
@@ -35,7 +35,7 @@ STAMP_SCHEMA = object_schema({key: {"type": "integer"} for key in ("device", "in
 REFERENCE_SCHEMA = object_schema({"project_id": HASH, "kind": {"const": "short_term"}, "id": IDENTIFIER,
     "generation": {"type": "integer", "minimum": 1}, "content_digest": HASH},
     ("project_id", "kind", "id", "generation", "content_digest"))
-ENTRY_SCHEMA = object_schema({"id": IDENTIFIER, "reference": REFERENCE_SCHEMA, "updated_at": SHORT, "content_digest": HASH,
+ENTRY_SCHEMA = object_schema({"empty_bootstrap": {"type": "boolean"}, "id": IDENTIFIER, "reference": REFERENCE_SCHEMA, "updated_at": SHORT, "content_digest": HASH,
     "file_sha256": HASH, "goal_generation": {"type": "integer", "minimum": 1}},
     ("id", "reference", "updated_at", "content_digest", "file_sha256", "goal_generation"))
 INDEX_SCHEMA = object_schema({"schema_version": {"const": 1}, "project_id": HASH,
@@ -86,6 +86,25 @@ def configure(state, *, checkpoint_scan=None, memory_scan=None, expected_generat
 def _stamp(info):
     return {"device": info.st_dev, "inode": info.st_ino, "size": info.st_size,
             "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns}
+
+
+def empty_bootstrap(row):
+    """Keep the original recovery anchor, but do not rank it as useful work."""
+    return (row.get("checkpoint") == "started" and not row.get("evidence_ids")
+            and not row.get("important_files") and not row.get("failures")
+            and (row.get("goal_origin") == "bootstrap"
+                 or row.get("goal") == "Native session bootstrap; recall relevant repository context"))
+
+
+def _summary(row, project, raw):
+    content = digest(row)
+    result = {"id": row["id"], "updated_at": row["updated_at"], "content_digest": content,
+              "file_sha256": hashlib.sha256(raw).hexdigest(), "goal_generation": row.get("goal_generation", 1),
+              "reference": {"project_id": project, "kind": "short_term", "id": row["id"],
+                            "generation": row.get("goal_generation", 1), "content_digest": content}}
+    if empty_bootstrap(row):
+        result["empty_bootstrap"] = True
+    return result
 
 
 class CheckpointIndex:
@@ -139,16 +158,17 @@ class CheckpointIndex:
         row = loads(raw, schema)
         if row["id"] + ".yaml" != name or row["repository_identity"] != self.project:
             raise HarnessError("CHECKPOINT_RECORD_BINDING_MISMATCH")
-        return row, {"id": row["id"], "updated_at": row["updated_at"], "content_digest": digest(row),
-                     "file_sha256": hashlib.sha256(raw).hexdigest(), "goal_generation": row.get("goal_generation", 1),
-                     "reference": {"project_id": self.project, "kind": "short_term", "id": row["id"],
-                                   "generation": row.get("goal_generation", 1), "content_digest": digest(row)}}
+        return row, _summary(row, self.project, raw)
 
     def _load_index(self, metrics):
         try:
             raw = read_regular_file(self.path, max_bytes=2 * 1024 * 1024)
             metrics["index_bytes_read"] += len(raw)
-            index = loads(raw, INDEX_SCHEMA)
+            if raw.startswith(b"{"):
+                from .validation import _json_report
+                index = validate(_json_report(raw), INDEX_SCHEMA)
+            else:
+                index = loads(raw, INDEX_SCHEMA)
             if index["project_id"] != self.project or index["inventory_digest"] != digest(index["inventory"]):
                 raise HarnessError("CHECKPOINT_INDEX_BINDING_MISMATCH")
             if digest({key: value for key, value in index.items() if key != "index_digest"}) != index["index_digest"]:
@@ -163,6 +183,12 @@ class CheckpointIndex:
             return index
         except (OSError, ValueError, HarnessError):
             return None
+
+    def _save(self, index):
+        # Compact flow-style YAML. Legacy block-style indexes are still read.
+        from .supervisor_store import atomic_write
+        validate(index, INDEX_SCHEMA)
+        atomic_write(self.path, canonical(index) + b"\n")
 
     def _rebuild(self, prior, inventory, complete, deadline, metrics, schema, cursor=None, cache=None):
         position, entries, invalid = 0, [], 0
@@ -202,7 +228,7 @@ class CheckpointIndex:
                "inventory_complete": stable, "scan_complete": stable and position == len(names),
                "next_position": position, "entries": entries, "invalid_records": invalid}
         row["index_digest"] = digest(row)
-        dump(self.path, row, INDEX_SCHEMA)
+        self._save(row)
         return row
 
     def select(self, *, exclude_session=None, cursor=None, rebuild=False):
@@ -233,7 +259,7 @@ class CheckpointIndex:
                 metrics["index_hit"] = True
             candidates = sorted(index["entries"], key=lambda row: (row["updated_at"], row["id"]), reverse=True)
             for candidate in candidates:
-                if candidate["id"] == exclude_session:
+                if candidate["id"] == exclude_session or candidate.get("empty_bootstrap"):
                     continue
                 if len(selected) >= self.limits["returned_count"]:
                     break
@@ -248,6 +274,8 @@ class CheckpointIndex:
                     else:
                         metrics["records_examined"] += 1
                         row, checked = self._read_record(candidate["id"] + ".yaml", metrics, SHORT_SCHEMA)
+                    if empty_bootstrap(row):  # old index without the optional marker
+                        continue
                     if checked != candidate:
                         raise HarnessError("CHECKPOINT_INDEX_CONTENT_CHANGED")
                     selected.append((row, self.directory / (candidate["id"] + ".yaml")))
@@ -279,10 +307,7 @@ class CheckpointIndex:
         others_new = {name: stamp for name, stamp in inventory.items() if name != row["id"] + ".yaml"}
         path = safe_private(self.directory / (row["id"] + ".yaml"))
         raw = read_regular_file(path, max_bytes=self.limits["max_record_bytes"])
-        summary = {"id": row["id"], "updated_at": row["updated_at"], "content_digest": digest(row),
-                   "file_sha256": hashlib.sha256(raw).hexdigest(), "goal_generation": row.get("goal_generation", 1),
-                     "reference": {"project_id": self.project, "kind": "short_term", "id": row["id"],
-                                   "generation": row.get("goal_generation", 1), "content_digest": digest(row)}}
+        summary = _summary(row, self.project, raw)
         valid = complete and prior["scan_complete"] and others_new == others_old and prior["limits_digest"] == digest(self.limits)
         entries = [entry for entry in prior["entries"] if entry["id"] != row["id"]]
         if len(entries) < 1024:
@@ -293,4 +318,4 @@ class CheckpointIndex:
                    "inventory_digest": digest(inventory), "inventory_complete": complete,
                    "scan_complete": valid, "entries": entries, "next_position": len(inventory) if valid else 0}
         updated["index_digest"] = digest({key: value for key, value in updated.items() if key != "index_digest"})
-        dump(self.path, updated, INDEX_SCHEMA)
+        self._save(updated)
