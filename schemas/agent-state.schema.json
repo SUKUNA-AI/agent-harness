@@ -16,7 +16,6 @@
       "enum": [
         "owner",
         "reviewer",
-        "helper",
         "architect",
         "diagnostician"
       ]

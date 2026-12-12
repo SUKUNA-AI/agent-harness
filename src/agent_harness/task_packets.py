@@ -78,7 +78,9 @@ def schema_file(supervisor, name, version, *, plan=None):
         if plan is None and getattr(supervisor, "plan_input", None):
             from .strict_yaml import load
             plan = load(supervisor.plan_input)
-        if (contract.get("tooling_schema_version") == 1 or state.get("tooling_schema_version") == 1
+        from .model_profiles import PROFILES
+        if (state.get("environment", {}).get("model_profile") in PROFILES
+                or contract.get("tooling_schema_version") == 1 or state.get("tooling_schema_version") == 1
                 or isinstance(plan, dict) and "tooling_schema_version" in plan):
             from .work_contract import AGENT_PLAN_TOOLING_SCHEMA
             selected_name = AGENT_PLAN_TOOLING_SCHEMA

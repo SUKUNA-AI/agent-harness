@@ -41,7 +41,9 @@ class WorkCLITests(unittest.TestCase):
 assert '--model' in args
 assert 'agents.enabled=false' in args
 """
-        fake = FAKE.replace("--json --output-schema", "--json --output-schema --model").replace("prompt=args[-1]", discovery + "prompt=args[-1]")
+        fake = (FAKE.replace("--json --output-schema", "--json --output-schema --model")
+                .replace("prompt=args[-1]", discovery + "prompt=args[-1]")
+                .replace("sid=str(uuid.uuid5", "sid=str(uuid.uuid4()) if 'HARNESS_FINAL_REVIEW' in prompt else str(uuid.uuid5"))
         self.fake.write_text(fake.replace(slow, "if mode=='slow':\n while True:time.sleep(0.05)"), encoding="utf-8")
         self.run_dir = self.root / "private" / "run"
         self.environment = {**os.environ, "CODEX_HOME": str(self.root / "codex-home")}

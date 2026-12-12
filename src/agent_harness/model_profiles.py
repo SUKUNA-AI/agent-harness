@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
 import time
 import uuid
@@ -64,7 +62,8 @@ def observe(adapter, options, result):
 
 def _paths(root, state):
     base = canonical_directory(state) / "model-profiles"
-    key = hashlib.sha256(os.path.normcase(str(canonical_directory(root))).encode()).hexdigest()
+    from .execution_ledger import repository_identity
+    key = repository_identity(canonical_directory(root))
     return base / (key + ".json"), base / "default.json"
 
 
@@ -103,13 +102,27 @@ def dispatch(argv):
             result = usage(args.root, args.state_dir)
         else:
             from .supervisor import Supervisor
-            supervisor = Supervisor(args.run_dir)
+            supervisor = Supervisor(args.run_dir, state_dir=args.state_dir if "--state-dir" in argv else None)
             supervisor.load()
             files = sorted((supervisor.path / "model-usage").glob("*.json"))
-            rows = [json.loads(read_regular_file(f, max_bytes=4096)) for f in files]
-            result = dict(profile=active(supervisor), observed=len(rows), calls=rows[-10:],
-                          reroutes=sum(row["reroutes"] for row in rows), omitted=max(len(rows)-10, 0),
-                          totals=supervisor.state["metrics"])
+            from collections import deque
+            from .core import canonical
+            recent = deque(maxlen=10)
+            reroutes = unknown = 0
+            for file in files:
+                row = json.loads(read_regular_file(file, max_bytes=4096))
+                recent.append(row)
+                reroutes += row["reroutes"]
+                unknown += row["effective"] is None
+            metrics = supervisor.state["metrics"]
+            result = dict(profile=active(supervisor), observed=len(files), calls=list(recent),
+                          reroutes=reroutes, effective_unknown=unknown,
+                          complete=metrics.get("model_invocations") == len(files) and not unknown,
+                          totals={k: metrics.get(k) for k in ("input_tokens", "cached_input_tokens",
+                              "output_tokens", "model_invocations", "missing_usage_turns", "cost")})
+            while len(canonical(result)) > 3970 and result["calls"]:
+                result["calls"].pop(0)
+            result["omitted"] = len(files) - len(result["calls"])
     else:
         p.add_argument("choice", nargs="?", choices=(*PROFILES, "status", "explain"), default="status")
         p.add_argument("--global", dest="all_projects", action="store_true")

@@ -11,7 +11,7 @@ args = sys.argv[1:]
 if '--version' in args:
     print('opencode v2.2.5'); raise SystemExit
 if '--help' in args:
-    print('exec resume SESSION_ID --json --output-schema; run --format json --session SESSION --standalone; session list export'); raise SystemExit
+    print('exec resume SESSION_ID --json --output-schema ; run --format json --session SESSION --standalone; session list export'); raise SystemExit
 prompt=args[-1]
 bound = Path(__file__).with_suffix('.bind-' + str(os.getpid()))
 end = time.monotonic() + 30

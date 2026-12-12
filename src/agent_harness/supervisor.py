@@ -52,13 +52,13 @@ class Supervisor:
         return ((self.contract["mode"] == "managed" and self.state["schema_version"] >= 2)
                 or (self.profiled and not self.contract["task"]["read_only"]))
 
-    def _profile_preflight(self, profile):
+    def _profile_preflight(self, profile, capabilities=None):
         from .model_profiles import probe, routes
         routes(profile)
         if any(self.contract.get(key, {}).get("backend", "codex") != "codex" for key in ("execution", "review_execution")):
             raise HarnessError("Codex profiles cannot mix external backends")
         adapter = self._adapter()
-        capabilities = adapter.capabilities()
+        capabilities = capabilities or adapter.capabilities()
         if not capabilities.get("model_flag") or not capabilities.get("resume_model_flag"):
             raise HarnessError("Installed Codex cannot explicitly bind both exec and resume models")
         probe(adapter, profile, self.state["source_cwd"])
@@ -121,7 +121,7 @@ class Supervisor:
         supervisor.contract = contract
         with supervisor.store.lease("initialize work"):
             from . import plan_quality
-            if plan_quality.recover_creation(supervisor, contract, cwd, max_rounds=max_planning_rounds):
+            if plan_quality.recover_creation(supervisor, contract, cwd, max_rounds=max_planning_rounds, model_profile=model_profile):
                 from .tooling_state import ensure as ensure_tooling_state
                 ensure_tooling_state(supervisor)
                 return supervisor
@@ -950,7 +950,7 @@ class Supervisor:
             self.state["environment"]["codex_version"] = str(capabilities.get("version", "unobserved"))
             if self.profiled:
                 try:
-                    self._profile_preflight(self.state["environment"]["model_profile"])
+                    self._profile_preflight(self.state["environment"]["model_profile"], capabilities)
                 except (HarnessError, OSError, ValueError) as error:
                     self.transition("BLOCKED_ENVIRONMENT", str(error))
                     return self.write_report()

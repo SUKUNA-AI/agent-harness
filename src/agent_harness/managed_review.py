@@ -337,12 +337,23 @@ def _validate_subject(supervisor, verdict, binding):
             raise HarnessError("Original mission coverage does not permit final approval")
 
 
+def _independent(supervisor, records, completion):
+    from .model_profiles import active
+    if supervisor is None or not active(supervisor):
+        return True
+    thread = completion["payload"].get("thread_id")
+    return bool(thread) and all(row["payload"].get("thread_id") != thread
+        for row in records if row["record_type"] == "completion" and row["node_id"] != "@review")
+
+
 def _record_errors(records, record, *, strict=False, supervisor=None):
     """Integrity of a known verdict is independent of whether it approves."""
     by_id = {r["record_id"]: r for r in records}
     completion = by_id.get(record["payload"]["completion_ref"])
     if completion is None or completion["record_type"] != "completion" or completion["invocation_id"] != record["invocation_id"]:
         return ["final-review completion subject mismatch"]
+    if not _independent(supervisor, records, completion):
+        return ["reviewer session identity missing or shared with a worker"]
     intent = by_id.get(completion["payload"]["intent_ref"])
     if (intent is None or intent["record_type"] != "invocation_intent" or intent["node_id"] != "@review"
             or intent["invocation_id"] != record["invocation_id"]
@@ -566,6 +577,9 @@ def review_candidate(supervisor, run, candidate):
     if (completion["payload"]["outcome"] != "completed" or completion["payload"]["process_tree_stopped"] is False
             or supervisor.contract["schema_version"] == 2 and completion["payload"]["process_tree_stopped"] is not True):
         supervisor.transition("UNKNOWN_OUTCOME", "Final reviewer has no confirmed successful response")
+        return None
+    if not _independent(supervisor, receipt_records, completion):
+        supervisor.transition("BLOCKED_AMBIGUOUS", "Missing or non-independent reviewer session")
         return None
     artifact = completion["payload"]["logs"]
     if artifact["stdout"] is None:

@@ -50,7 +50,9 @@ def validate_plan(plan, contract):
     node_selection = isinstance(tasks, list) and any(isinstance(node, dict) and "execution" in node for node in tasks)
     if isinstance(plan, dict) and (node_selection or contract.get("tooling_schema_version") == 1):
         plan.setdefault("tooling_schema_version", 1)
-    validate(plan, AGENT_PLAN_TOOLING_SCHEMA if isinstance(plan, dict) and "tooling_schema_version" in plan else "agent-plan.schema.json")
+    extended = isinstance(plan, dict) and ("tooling_schema_version" in plan or (
+        isinstance(tasks, list) and any(isinstance(n, dict) and n.get("role") == "helper" for n in tasks)))
+    validate(plan, AGENT_PLAN_TOOLING_SCHEMA if extended else "agent-plan.schema.json")
     nodes = plan["tasks"]
     by_id = {node["id"]: node for node in nodes}
     if len(by_id) != len(nodes):
