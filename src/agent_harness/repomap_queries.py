@@ -19,6 +19,7 @@ SOURCE_EXTENSIONS = {".py", ".pyi", ".rs", ".js", ".ts", ".tsx", ".jsx", ".c", "
 
 
 def _source(root, name, *, max_bytes=262144, skips=None):
+    sanitized(name)
     path = _path(root, name)
     def skipped(reason):
         if skips is not None:
@@ -34,41 +35,53 @@ def _source(root, name, *, max_bytes=262144, skips=None):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return skipped("source_encoding_unavailable")
-    sanitized(text)
+    try:
+        sanitized(text)
+    except HarnessError:
+        # Never pass the rejected text (or the exception detail) to the caller.
+        return skipped("source_safety_filter")
     return text, hashlib.sha256(data).hexdigest()
 
 
-def _files(root, inventory=None):
+def _files(root, inventory=None, *, skips=None):
     """Use the same snapshot inventory, including tracked files now ignored."""
     tree = inventory if inventory is not None else snapshot({"cwd": str(root), "scope": {"exclude": []}})
     names = []
     for name, entry in tree["files"].items():
         name.encode("utf-8", errors="strict")
         if entry.get("kind") == "file" and Path(name).suffix.lower() in SOURCE_EXTENSIONS:
-            _path(root, name)
+            try:
+                sanitized(name)
+                _path(root, name)
+            except (HarnessError, OSError):
+                if skips is None:
+                    raise
+                skips.append({"path": "<withheld>", "reason": "path_filter"})
+                continue
             names.append(name)
     return sorted(names)[:4096], len(names) > 4096, "snapshot_inventory"
 
 
-class MatchRows(list):
-    def __init__(self, rows=(), reasons=(), skipped_sources=()):
-        super().__init__(rows)
-        self.truncation_reasons = list(reasons)
-        self.skipped_sources = list(skipped_sources)
-
-
-def _matches(root, names, token):
-    """Narrow rg to known safe source names; never execute trace/model text."""
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", token):
+def _matches(root, names, tokens, truncations, source_for):
+    """One bounded search per file batch, with per-identifier match caps."""
+    tokens = list(dict.fromkeys(tokens))
+    if not tokens or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", t) for t in tokens):
         raise HarnessError("Symbol lookup requires a bounded identifier")
+    hits = {token: [] for token in tokens}
+
+    def record(name, line, matched):
+        for token in matched:
+            if len(hits[token]) < 8192:
+                hits[token].append((name, line))
+            elif "global_match_cap" not in truncations:
+                truncations.append("global_match_cap")
+
     rg = shutil.which("rg")
-    result = []
-    reasons = []
-    skipped_sources = []
-    if rg and names:
-        # Batch argv size remains safe on Windows and does not need a shell.
+    if rg:
+        patterns = [arg for token in tokens for arg in ("-e", token)]
         for start in range(0, len(names), 64):
-            process = subprocess.run([rg, "--no-config", "--json", "-n", "-F", "-w", "--", token, *names[start:start + 64]],
+            batch = names[start:start + 64]
+            process = subprocess.run([rg, "--no-config", "--json", "-n", "-F", "-w", *patterns, "--", *batch],
                                      cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
             if process.returncode not in {0, 1}:
                 raise HarnessError("rg symbol query failed")
@@ -79,16 +92,17 @@ def _matches(root, names, token):
                 if row.get("type") == "match":
                     data = row["data"]
                     name = data["path"]["text"].replace("\\", "/")
-                    _path(root, name)
-                    result.append((name, data["line_number"]))
+                    if name not in batch:
+                        raise HarnessError("rg returned a path outside the source inventory")
+                    record(name, data["line_number"], {m["match"]["text"] for m in data["submatches"]})
     else:
-        pattern = re.compile(r"\b" + re.escape(token) + r"\b")
+        pattern = re.compile(r"\b(?:" + "|".join(tokens) + r")\b")
         for name in names:
-            source = _source(root, name, skips=skipped_sources)
+            source = source_for(name, remember=False)
             if source:
-                result.extend((name, index) for index, line in enumerate(source[0].split("\n"), 1) if pattern.search(line))
-    return MatchRows(result[:8192], [*reasons, *(row["reason"] for row in skipped_sources),
-        *(["global_match_cap"] if len(result) > 8192 else [])], skipped_sources)
+                for index, line in enumerate(source[0].split("\n"), 1):
+                    record(name, index, set(pattern.findall(line)))
+    return hits
 
 
 def query_repository(root, mode, *, revision=None, target=None, changed=(), symbol=None,
@@ -98,6 +112,7 @@ def query_repository(root, mode, *, revision=None, target=None, changed=(), symb
     if type(max_bytes) is not int or not 2048 <= max_bytes <= 65536 or type(offset) is not int or offset < 0:
         raise HarnessError("Repository query bounds require 2048..65536 bytes and nonnegative offset")
     root = _root(root)
+    sanitized([target, *changed, symbol, path])
     head = _git(root, "rev-parse", "HEAD")
     actual_revision = os.fsdecode(head).strip() if head else "directory"
     if revision:
@@ -105,32 +120,30 @@ def query_repository(root, mode, *, revision=None, target=None, changed=(), symb
         if not expected or os.fsdecode(expected).strip() != actual_revision:
             raise HarnessError("Requested revision is not the current checkout; use its isolated worktree")
     tree = snapshot({"cwd": str(root), "scope": {"exclude": []}})
-    names, partial, method = _files(root, tree)
+    skipped_sources = []
+    names, partial, method = _files(root, tree, skips=skipped_sources)
     rows, consulted, lsp_status = [], {}, "not_requested"
     truncations = ["source_inventory_cap"] if partial else []
-    skipped_sources = []
+    if skipped_sources:
+        truncations.append("path_filter")
+        partial = True
     inventory_digest = digest({name: tree["files"][name] for name in names})
 
-    def matches(selected_names, token):
-        found = _matches(root, selected_names, token)
-        truncations.extend(found.truncation_reasons)
-        skipped_sources.extend(found.skipped_sources)
-        return found
-
-    def source_for(name):
-        source = _source(root, name, skips=skipped_sources)
-        if source is None:
-            truncations.append(skipped_sources[-1]["reason"])
-        return source
+    def source_for(name, *, remember=True):
+        if name not in consulted:
+            source = _source(root, name, skips=skipped_sources)
+            if source is None:
+                truncations.append(skipped_sources[-1]["reason"])
+            if not remember:
+                return source
+            consulted[name] = source
+        return consulted[name]
 
     def add(name, line, rank, reason, *, selected_symbol=None, end_line=None, confidence="heuristic"):
         if len(rows) >= 8192:
             truncations.append("global_row_cap")
             return
-        source = consulted.get(name)
-        if source is None:
-            source = source_for(name)
-            consulted[name] = source
+        source = source_for(name)
         if not source:
             truncations.append("source_unavailable_or_size_cap")
             return
@@ -195,7 +208,7 @@ def query_repository(root, mode, *, revision=None, target=None, changed=(), symb
         for line, text in enumerate(selected[0].split("\n"), 1):
             if pattern.search(text):
                 add(path, line, 100, "direct definition syntax", selected_symbol=symbol)
-        for name, line in matches(names, symbol):
+        for name, line in _matches(root, names, [symbol], truncations, source_for)[symbol]:
             add(name, line, 50, "identifier occurrence; semantic reference not guaranteed", selected_symbol=symbol)
     else:
         targets = [target] if mode == "related-tests" else list(changed)
@@ -208,20 +221,26 @@ def query_repository(root, mode, *, revision=None, target=None, changed=(), symb
             for name in tests:
                 if stem in Path(name).stem:
                     add(name, 1, 90, "test filename corresponds to changed module")
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", stem):
-                for name, line in matches(tests if mode == "related-tests" else names, stem):
-                    if name != target_name:
-                        add(name, line, 80, "module/import identifier occurrence")
+            tokens = [stem] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", stem) else []
             if mode == "change-impact" and (root / target_name).exists():
                 source = source_for(target_name)
                 if source:
-                    all_tokens = re.findall(r"\b(?:def|class|fn|struct|function)\s+([A-Za-z_]\w*)", source[0])
-                    if len(all_tokens) > 16:
+                    definitions = re.findall(r"\b(?:def|class|fn|struct|function)\s+([A-Za-z_]\w*)", source[0])
+                    if len(definitions) > 16:
                         truncations.append("changed_symbol_cap")
-                    tokens = all_tokens[:16]
-                    for token in tokens:
-                        for name, line in matches(names, token):
-                            if name != target_name:
+                    for token in definitions[:16]:
+                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", token):
+                            tokens.append(token)
+                        else:
+                            truncations.append("unsupported_identifier")
+            if tokens:
+                hits = _matches(root, tests if mode == "related-tests" else names, tokens, truncations, source_for)
+                for idx, token in enumerate(tokens):
+                    for name, line in hits[token]:
+                        if name != target_name:
+                            if idx == 0 and token == stem:
+                                add(name, line, 80, "module/import identifier occurrence")
+                            else:
                                 add(name, line, 60, "changed module symbol occurrence", selected_symbol=token)
     # Re-read bindings after query to reject stale line references.
     for name, source in consulted.items():
@@ -293,7 +312,38 @@ def dispatch(argv):
     parser.add_argument("--use-lsp", action="store_true")
     parser.add_argument("--lsp-server", nargs="+")
     args = vars(parser.parse_args(argv))
-    value = query_repository(**args)
+    try:
+        value = query_repository(**args)
+    except (HarnessError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+        import sys
+        print(json.dumps({"error": str(error) if isinstance(error, HarnessError) else "Query input unavailable",
+                          "type": type(error).__name__}), file=sys.stderr)
+        return 2
     from .output import write_json
     write_json(value, max_bytes=args["max_bytes"])
     return 0
+
+
+def impact_dispatch(argv):
+    """Emit a compact change summary without source snippets."""
+    import sys
+    from .impact import analyze
+    from .output import write_json
+
+    parser = argparse.ArgumentParser(description=impact_dispatch.__doc__)
+    parser.add_argument("--root", required=True)
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--changed", action="append", default=[], help="Explicit relative path (repeatable)")
+    choice.add_argument("--since", help="Base Git commit, defaults to HEAD")
+    choice.add_argument("--clear-cache", action="store_true", help="Remove this checkout's impact index")
+    parser.add_argument("--cache-dir", help="Optional private directory outside the checkout")
+    parser.add_argument("--max-bytes", type=int, default=4096)
+    args = vars(parser.parse_args(argv))
+    try:
+        value = analyze(**args)
+        write_json(value, max_bytes=args["max_bytes"])
+        return 0
+    except (OSError, ValueError, HarnessError, ImportError) as error:
+        print(json.dumps({"error": str(error) if isinstance(error, HarnessError) else "Impact input unavailable",
+                          "type": type(error).__name__}), file=sys.stderr)
+        return 2
