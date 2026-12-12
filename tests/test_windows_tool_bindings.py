@@ -54,7 +54,7 @@ class PrivateToolBindingsTests(unittest.TestCase):
                 local._seed_python_project(root, project, python_lsp={})
 
     def test_platform_homes_and_temp_are_private_without_ambient_injection(self):
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+        with tempfile.TemporaryDirectory() as folder, patch.object(os, 'environ', {**os.environ,
             "OPENROUTER_API_KEY": "fixture-secret", "NODE_OPTIONS": "fixture-injection",
             "USERPROFILE": "fixture-ambient", "APPDATA": "fixture-ambient"}):
             root = Path(folder).resolve()

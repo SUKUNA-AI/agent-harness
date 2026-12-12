@@ -25,6 +25,25 @@ from agent_harness.format_bench import benchmark, select_format, encode_toon, re
 from agent_harness.strict_yaml import StrictYAMLError, dump, load, validate
 
 
+def private_rg(case):
+    # WindowsApps ancestors cannot always be pinned. Use an ordinary copy in
+    # positive fixtures without changing the verifier or unrelated env entries.
+    candidate = shutil.which("rg")
+    if os.name != "nt" or not candidate:
+        return candidate
+    tools = case.base / "tools"
+    tools.mkdir()
+    target = tools / "rg.exe"
+    shutil.copyfile(candidate, target)
+    previous = os.environ.get("PATH")
+    if previous is None:
+        case.addCleanup(os.environ.pop, "PATH", None)
+    else:
+        case.addCleanup(os.environ.__setitem__, "PATH", previous)
+    os.environ["PATH"] = str(tools) + os.pathsep + (previous or "")
+    return str(target)
+
+
 def closed_python_fixture(base):
     """An actual, private bounded runtime; ordinary external Python is unsupported."""
     if os.name != "nt":
@@ -83,17 +102,7 @@ class KnowledgeScenarios(unittest.TestCase):
         return value
 
     def test_ledger_govern_reuses_empty_search_only_with_unchanged_complete_closure(self):
-        # App-bundled rg can be executable but live below an unpinnable
-        # WindowsApps ancestor. Give this positive closure fixture an ordinary
-        # private copy; the production verifier remains fail-closed.
-        candidate = shutil.which("rg")
-        if os.name == "nt" and candidate:
-            tools = self.base / "tools"
-            tools.mkdir()
-            shutil.copyfile(candidate, tools / "rg.exe")
-            environment = patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ.get("PATH", "")})
-            environment.start()
-            self.addCleanup(environment.stop)
+        private_rg(self)
         ledger = self.ledger()
         output = self.base / "empty.txt"
         output.write_text("", encoding="utf-8")
@@ -359,13 +368,15 @@ class ReuseSafetyRegressions(unittest.TestCase):
     """Actual reproductions: fresh final gates are independent of these read caches."""
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve()
         self.repo = self.base / "repo"
         self.repo.mkdir()
         (self.repo / "tracked.txt").write_text("one")
         (self.repo / ".gitignore").write_text("ignored.txt\n")
+        # Win32 putenv drops empty entries when patch.dict restores os.environ.
+        # Pass the complete Python mapping to preserve indexed Git config pairs.
         for args in (["init"], ["add", "."], ["-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false", "commit", "-m", "fixture"]):
-            subprocess.run(["git", *args], cwd=self.repo, capture_output=True, check=True)
+            subprocess.run(["git", *args], cwd=self.repo, env=os.environ.copy(), capture_output=True, check=True)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -450,7 +461,7 @@ class ReuseSafetyRegressions(unittest.TestCase):
     def test_cache_revalidates_live_environment_and_never_migrates_legacy_proof_in_place(self):
         check, proof, cache = self.cache_case("tracked.txt")
         self.assertTrue(cache.get(check, proof)["hit"])
-        with patch.dict(os.environ, {"REUSE_AUDIT_OPTION": "changed"}):
+        with patch.object(os, "environ", {**os.environ, "REUSE_AUDIT_OPTION": "changed"}):
             self.assertFalse(cache.get(check, proof)["hit"])
         legacy = deepcopy(proof)
         legacy["schema_version"] = 1
@@ -483,18 +494,9 @@ class ReuseSafetyRegressions(unittest.TestCase):
                            isolated_environment=True, no_external_dependencies=True)
 
     def test_controlled_rg_reuses_actual_empty_read_but_not_ignored_file_edit(self):
-        rg = shutil.which("rg")
+        rg = private_rg(self)
         if not rg:
             self.skipTest("rg unavailable")
-        if os.name == "nt":
-            tools = self.base / "tools"
-            tools.mkdir()
-            target = tools / "rg.exe"
-            shutil.copyfile(rg, target)
-            rg = str(target)
-            environment = patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ.get("PATH", "")})
-            environment.start()
-            self.addCleanup(environment.stop)
         argv = [rg, "--no-config", "--no-ignore-parent", "--no-ignore-global", "--no-ignore-vcs", "CLOSURE_SENTINEL", "."]
         result = subprocess.run(argv, cwd=self.repo, capture_output=True)
         self.assertEqual(result.returncode, 1)

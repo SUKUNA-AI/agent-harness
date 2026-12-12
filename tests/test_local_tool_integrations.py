@@ -83,7 +83,7 @@ class LocalToolIntegrationTests(unittest.TestCase):
 
     def test_context7_private_launcher_rejects_ambient_injection_and_code_drift(self):
         exe = self.executable("import sys\nprint('4.6.0' if '--version' in sys.argv else '--transport')\n")
-        with patch.dict(os.environ, {"NODE_OPTIONS": "--require fixture-injection", "HTTP_PROXY": "fixture-proxy", "CONTEXT7_API_KEY": "fixture-secret"}):
+        with patch.object(os, 'environ', {**os.environ, "NODE_OPTIONS": "--require fixture-injection", "HTTP_PROXY": "fixture-proxy", "CONTEXT7_API_KEY": "fixture-secret"}):
             invocation = prepare_context7(self.source, self.root / "context7", executable=exe)
         self.assertEqual(invocation["mode"], "public-anonymous")
         self.assertEqual(invocation["argv"][-2:], ["--transport", "stdio"])
@@ -123,7 +123,7 @@ out=pathlib.Path(sys.argv[sys.argv.index('--out')+1])/'graphify-out';out.mkdir(p
         implementation.parent.mkdir(parents=True)
         implementation.write_text("MODE = 'initial'\n")
         frozen = source_snapshot(self.source)
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only-not-a-real-key",
+        with patch.object(os, 'environ', {**os.environ, "OPENAI_API_KEY": "fixture-only-not-a-real-key",
                                    "PYTHONHOME": str(self.root / "not-a-python-home")}):
             receipt = build_local_graph_index(self.source, self.root / "indexes", executable=exe)
         self.assertEqual(receipt["source_snapshot_digest"], frozen["digest"])

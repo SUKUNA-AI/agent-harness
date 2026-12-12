@@ -78,7 +78,7 @@ class NativeSessionTests(unittest.TestCase):
         self.assertIn("Task checkpoint", json.dumps(second))
         for path in self.state.rglob("*"):
             if path.is_file():
-                self.assertNotIn(marker, path.read_text())
+                self.assertNotIn(marker.encode('utf-8'), path.read_bytes())
         other = self.base / "other"
         other.mkdir()
         separate = session.hook_packet(self.state, self.event(cwd=str(other)))

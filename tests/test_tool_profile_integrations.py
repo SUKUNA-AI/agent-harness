@@ -143,11 +143,12 @@ class ToolProfileIntegrationTests(unittest.TestCase):
         for name in ("serena", "context7"):
             source = deepcopy(builtin_profiles()["coding-context7"])
             source["servers"] = [server for server in source["servers"] if server["id"] == name]
-            def launcher(root, cache, *, executable=name):
+            def launcher(root, cache, *, executable=name, python_lsp=None):
+                self.assertIsNone(python_lsp)
                 return [sys.executable, "-I", helper, name + "-stdio", "--executable", executable,
                     "--project", str(root), "--cache-root", str(cache)]
             with self.subTest(server=name), patch.object(local, name + "_stdio_argv", side_effect=launcher) as selected, \
-                    patch.dict(os.environ, {"PYTHONPATH": str(self.private), "PYTHONSTARTUP": str(self.private / "sitecustomize.py")}):
+                    patch.object(os, 'environ', {**os.environ, "PYTHONPATH": str(self.private), "PYTHONSTARTUP": str(self.private / "sitecustomize.py")}):
                 runtime = execution_profile(source, self.source, cache_root=self.private)
                 self.assertEqual(resolved_servers(runtime, self.source, cache_root=self.private)[0]["command"][1:3], ["-I", helper])
                 count = selected.call_count
