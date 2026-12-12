@@ -152,7 +152,7 @@ def _group(values, category):
             "items": items, "omitted": selected - len(items)}
 
 
-def _checks(run, state, contract):
+def _checks(run, state, contract, *, max_items=MAX_ITEMS):
     definitions = contract.get("checks")
     if not isinstance(definitions, list):
         raise HarnessError("Invalid contract checks")
@@ -190,7 +190,7 @@ def _checks(run, state, contract):
         except (HarnessError, OSError, ValueError):
             row.update(recorded_status="invalid", result_available=None)
         counts[row["recorded_status"]] += 1
-        if len(items) < MAX_ITEMS:
+        if len(items) < max_items:
             items.append(row)
     return {"total": len(definitions), "required": required, "counts": dict(counts),
             "inspected": min(len(definitions), MAX_CHECKS), "items": items, "omitted": len(definitions) - len(items)}
@@ -277,6 +277,23 @@ def status_summary(run, state, max_bytes=8192):
     return _fit(_summary(run, state), max_bytes)
 
 
+def _checkpoint_record(run, version):
+    reference = f"checkpoints/{version:06d}.json"
+    record = _json(run, reference, MAX_CHECKPOINT_BYTES)
+    if _sha(record.get("digest")) != digest({k: v for k, v in record.items() if k != "digest"}):
+        raise HarnessError("Checkpoint content integrity failed")
+    saved, contract = record.get("state"), record.get("contract")
+    if (type(record.get("schema_version")) is not int or record["schema_version"] != 1
+            or type(record.get("version")) is not int or record["version"] != version
+            or not isinstance(saved, dict) or not isinstance(contract, dict)
+            or type(saved.get("checkpoints")) is not int or saved["checkpoints"] != version
+            or not isinstance(record.get("note"), str)
+            or not isinstance(record.get("next_safe_step"), str)):
+        raise HarnessError("Invalid checkpoint record")
+    _state(saved)
+    return record
+
+
 def _checkpoint(run, state):
     version = state.get("checkpoints", 0)
     if type(version) is not int or not 0 <= version <= 1_000_000:
@@ -286,18 +303,8 @@ def _checkpoint(run, state):
     reference = f"checkpoints/{version:06d}.json"
     result = {"status": "invalid", "version": version, "reference": reference}
     try:
-        record = _json(run, reference, MAX_CHECKPOINT_BYTES)
-        if _sha(record.get("digest")) != digest({k: v for k, v in record.items() if k != "digest"}):
-            raise HarnessError("Checkpoint content integrity failed")
-        saved, contract = record.get("state"), record.get("contract")
-        if (type(record.get("schema_version")) is not int or record["schema_version"] != 1
-                or type(record.get("version")) is not int or record["version"] != version
-                or not isinstance(saved, dict) or not isinstance(contract, dict)
-                or type(saved.get("checkpoints")) is not int or saved["checkpoints"] != version
-                or not isinstance(record.get("note"), str)
-                or not isinstance(record.get("next_safe_step"), str)):
-            raise HarnessError("Invalid checkpoint record")
-        _state(saved)
+        record = _checkpoint_record(run, version)
+        saved, contract = record["state"], record["contract"]
         result["digest"] = record["digest"]
         if any(saved.get(key) != state[key] or contract.get(key) != state[key] for key in ("run_id", "task_id")):
             result["status"] = "foreign"
