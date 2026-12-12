@@ -2,7 +2,7 @@
 //!
 //! These are not an OS sandbox or transaction isolation against an arbitrary writer.
 //! Non-Linux platforms retain their existing snapshot/RepoMap implementation; these
-//! new operations explicitly refuse unsupported platforms until separately qualified.
+//! The protocol-2 batch path additionally supports pinned reads on Windows.
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +20,7 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 impl Error {
-    fn new(kind: ErrorKind, message: &'static str) -> Self { Self {kind,message} }
+    pub(crate) fn new(kind: ErrorKind, message: &'static str) -> Self { Self {kind,message} }
 }
 impl From<std::io::Error> for Error {
     fn from(value: std::io::Error) -> Self {
@@ -54,6 +54,51 @@ pub fn read_bounded_until(path: &Path, limit: u64, deadline: Instant) -> Result<
 pub fn hash_regular_until(path: &Path, deadline: Instant) -> Result<HashedFile, Error> {
     hash_regular(path,Control {deadline,cancelled:None})
 }
+
+pub(crate) enum HashPhase { AfterBlock, BetweenPasses }
+
+// Reuse one open file for both passes. Never read more than the
+// observed size plus a single probe byte, even if a writer appends forever.
+pub(crate) fn double_digest(
+    file: &mut std::fs::File, size: u64, control: Control<'_>, mut hook: impl FnMut(HashPhase),
+) -> Result<String,Error> {
+    use std::io::{Read,Seek};
+    use sha2::{Digest,Sha256};
+    let changed = || Error::new(ErrorKind::Changed,"Native content changed between hash passes");
+    let mut buffer = [0u8; 65_536];
+    let mut digest = |file: &mut std::fs::File, hook: &mut dyn FnMut(HashPhase)| -> Result<_, Error> {
+        let mut hash = Sha256::new();
+        let mut remaining = size;
+        loop {
+            control.check()?;
+            let wanted = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+            let count = file.read(&mut buffer[..wanted])?;
+            control.check()?;
+            if count == 0 { break; }
+            remaining = remaining.checked_sub(count as u64).ok_or_else(changed)?;
+            hash.update(&buffer[..count]);
+            hook(HashPhase::AfterBlock);
+        }
+        if remaining != 0 { return Err(changed()); }
+        Ok(hash.finalize())
+    };
+    let first = digest(file, &mut hook)?;
+    hook(HashPhase::BetweenPasses);
+    file.rewind()?;
+    if first != digest(file, &mut hook)? { return Err(changed()); }
+    Ok(format!("{first:x}"))
+}
+
+pub(crate) fn verified_hash(path: &Path, limit: u64, deadline: Instant) -> Result<(String,u64),Error> {
+    let control = Control { deadline, cancelled:None };
+    control.check()?;
+    #[cfg(target_os="linux")]
+    { linux::hash_limited(path,limit,control,&mut |_| {}).map(|v| (v.sha256,v.size)) }
+    #[cfg(windows)]
+    { crate::snapshot::verified_windows_hash(path,limit,control) }
+    #[cfg(not(any(windows,target_os="linux")))]
+    { let _ = (path,limit); Err(Error::new(ErrorKind::UnsupportedPlatform,"Unsupported file read")) }
+}
 #[cfg(target_os="linux")]
 pub fn read_bounded(path: &Path, limit: u64, control: Control<'_>) -> Result<Vec<u8>, Error> {
     linux::read(path,limit,control,&mut |_| {})
@@ -74,6 +119,7 @@ pub fn hash_regular(_path: &Path, _control: Control<'_>) -> Result<HashedFile, E
 #[cfg(target_os="linux")]
 mod linux {
     use super::*;
+    #[cfg(test)]
     use sha2::{Digest,Sha256};
     use std::ffi::CString;
     use std::fs::{self,File,Metadata};
@@ -214,19 +260,22 @@ mod linux {
         hook(Phase::BeforeFinalCheck);input.check(control)?;
         Ok(data)
     }
-    pub(super) fn hash<F:FnMut(Phase)>(path:&Path,control:Control<'_>,hook:&mut F) -> Result<HashedFile,Error> {
-        let mut input=AnchoredFile::open(path,control,hook)?;hook(Phase::AfterOpen);
-        let mut hash=Sha256::new();let mut block=[0u8;BLOCK];let mut size=0u64;
-        loop {
-            control.check()?;let count=input.file.read(&mut block)?;control.check()?;
-            if count==0 {break;}
-            size=size.checked_add(count as u64).ok_or_else(changed)?;
-            hash.update(&block[..count]);hook(Phase::AfterHashBlock);
-        }
-        hook(Phase::BeforeFinalCheck);input.check(control)?;
-        if size!=input.before.size {return Err(changed());}
-        Ok(HashedFile {sha256:format!("{:x}",hash.finalize()),size,executable:input.before.mode&0o111!=0,
+    pub(super) fn hash_limited<F:FnMut(Phase)>(path:&Path,limit:u64,control:Control<'_>,hook:&mut F) -> Result<HashedFile,Error> {
+        let mut input=AnchoredFile::open(path,control,hook)?;
+        hook(Phase::AfterOpen);
+        let size=input.before.size;
+        if size>limit {return Err(Error::new(ErrorKind::TooLarge,"Native file exceeds hash limit"));}
+        let sha256=double_digest(&mut input.file,size,control,|phase| hook(match phase {
+            HashPhase::AfterBlock=>Phase::AfterHashBlock,
+            HashPhase::BetweenPasses=>Phase::AfterFirstRead,
+        }))?;
+        hook(Phase::BeforeFinalCheck);
+        input.check(control)?;
+        Ok(HashedFile {sha256,size,executable:input.before.mode&0o111!=0,
             device:input.before.dev,inode:input.before.ino})
+    }
+    pub(super) fn hash<F:FnMut(Phase)>(path:&Path,control:Control<'_>,hook:&mut F) -> Result<HashedFile,Error> {
+        hash_limited(path,u64::MAX,control,hook)
     }
 
     #[cfg(test)]
@@ -327,6 +376,17 @@ mod linux {
                     }
                 }).unwrap_err();
                 assert_eq!(error.kind,ErrorKind::Changed,"scenario {scenario}");
+            }
+        }
+        #[test]
+        fn verified_hash_rejects_replaced_leaf_and_synchronized_writes() {
+            let (_temp,path)=fixture();
+            for replace in [false,true] {
+                let err=hash_limited(&path,8,control(),&mut |phase| if phase==Phase::AfterFirstRead {
+                    if replace {fs::remove_file(&path).unwrap();}
+                    fs::write(&path,b"modified").unwrap();
+                }).unwrap_err();
+                assert_eq!(err.kind,ErrorKind::Changed);
             }
         }
         #[test]

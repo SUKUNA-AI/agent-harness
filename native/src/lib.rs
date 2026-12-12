@@ -1,4 +1,5 @@
 //! Bounded native mechanisms. Python remains the owner of policy and durable state.
+mod lua_policy;
 pub mod protocol;
 pub mod fs_read;
 pub mod lsp_session;

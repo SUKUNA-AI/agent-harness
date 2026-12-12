@@ -1,7 +1,7 @@
-//! One bounded request/response; no daemon, persistent index, or implicit version negotiation.
+//! One bounded request/response or an explicit sequence on the parent's pipes.
 use harness_native::{dispatch_legacy, protocol};
 use serde_json::{json, Value};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 const LEGACY_MAX_REQUEST: usize = 16 * 1024 * 1024;
 const LEGACY_MAX_RESPONSE: usize = 100 * 1024 * 1024;
@@ -24,6 +24,29 @@ fn legacy(raw: &[u8]) -> (Vec<u8>, i32) {
         Err(_) => (b"{\"schema_version\":1,\"error\":\"native response exceeds 100 MiB\"}\n".to_vec(),1),
     }
 }
+// An invalid complete record has its own error reply. A framing violation
+// terminates the stream rather than treating a suffix as another request.
+fn stream() -> io::Result<i32> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let count = input.by_ref().take((protocol::MAX_REQUEST_BYTES + 1) as u64)
+            .read_until(b'\n', &mut raw)?;
+        if count == 0 { return Ok(0); }
+        let complete = raw.ends_with(b"\n") && count <= protocol::MAX_REQUEST_BYTES;
+        let (bytes, _) = if complete || count > protocol::MAX_REQUEST_BYTES {
+            protocol::dispatch(&raw)
+        } else {
+            protocol::dispatch(b"")
+        };
+        output.write_all(&bytes)?;
+        output.flush()?;
+        if !complete { return Ok(1); }
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len()==2 && args[0]=="--lsp-session" {
@@ -32,9 +55,12 @@ fn main() {
             None=>std::process::exit(2),
         }
     }
+    if args == ["--protocol-version", "2", "--stream"] {
+        std::process::exit(stream().unwrap_or(1));
+    }
     let v2 = args == ["--protocol-version", "2"];
     if !args.is_empty() && !v2 {
-        let _ = io::stderr().write_all(b"usage: harness-native [--protocol-version 2]\n");
+        let _ = io::stderr().write_all(b"usage: harness-native [--protocol-version 2 [--stream]]\n");
         std::process::exit(2);
     }
     let cap = if v2 {protocol::MAX_REQUEST_BYTES} else {LEGACY_MAX_REQUEST};

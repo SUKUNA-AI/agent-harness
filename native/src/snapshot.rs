@@ -4,8 +4,10 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{self, File, Metadata};
+#[cfg(windows)]
+use std::fs::OpenOptions;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -767,15 +769,10 @@ fn lexical_absolute(path: &Path) -> Result<PathBuf, String> {
     Ok(result)
 }
 
+#[cfg(windows)]
 fn regular_open(path: &Path) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
@@ -793,7 +790,7 @@ fn regular_open(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn rooted_open(path: &Path) -> Result<File, String> {
     use std::ffi::CString;
     use std::os::unix::{
@@ -814,9 +811,6 @@ fn rooted_open(path: &Path) -> Result<File, String> {
     {
         return Err("regular source path must be normalized".into());
     }
-    #[cfg(target_os = "linux")]
-    let directory_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
     let directory_flags =
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
     let descriptor = unsafe { libc::open(c"/".as_ptr(), directory_flags) };
@@ -889,6 +883,86 @@ fn rooted_open(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+#[cfg(windows)]
+fn unsafe_windows_component(name: &str) -> bool {
+    if name.is_empty() || name.ends_with(['.', ' ']) { return true; }
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n, "0"|"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"))
+}
+
+// Pin ordinary ancestors without delete sharing, then deny writes and
+// replacement on the leaf. Recheck the opened handle and its pathname after
+// both passes. Accept local drive paths only, never devices, UNC or ADS.
+#[cfg(windows)]
+pub(crate) fn verified_windows_hash(
+    path: &Path,
+    limit: u64,
+    control: crate::fs_read::Control<'_>,
+) -> Result<(String, u64), crate::fs_read::Error> {
+    use crate::fs_read::{double_digest, Error, ErrorKind};
+    use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+    };
+    let unsafe_path = || Error::new(ErrorKind::UnsafeTopology, "Unsafe Windows input");
+    let changed = || Error::new(ErrorKind::Changed, "Native Windows file changed");
+    let raw = path.to_str().ok_or_else(unsafe_path)?;
+    if !path.is_absolute() || !raw.as_bytes()[0].is_ascii_alphabetic()
+        || raw.as_bytes().get(1) != Some(&b':') || raw[2..].contains([':', '\0'])
+        || raw[3..].split(['/', '\\']).any(unsafe_windows_component)
+        || path.components().count() > 512
+    {
+        return Err(unsafe_path());
+    }
+    let mut parents = Vec::new();
+    for parent in path.ancestors().skip(1).collect::<Vec<_>>().into_iter().rev() {
+        check_time(control.deadline).map_err(|_| Error::new(ErrorKind::Timeout,"Hash timeout"))?;
+        let directory = OpenOptions::new().access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(parent)?;
+        let meta = directory.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unsafe_path());
+        }
+        parents.push(directory);
+    }
+    let mut file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let meta = file.metadata()?;
+    // SAFETY: the File owns a valid handle for the duration of this call.
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+    {
+        return Err(unsafe_path());
+    }
+    if meta.len() > limit {
+        return Err(Error::new(ErrorKind::TooLarge, "Native file exceeds hash limit"));
+    }
+    let before = stamp(&meta, Some(&file)).map_err(|_| changed())?;
+    // Resolve short (8.3) aliases only after pinning every original component.
+    // Keep checking the original name as well as the resolved one.
+    let canonical = fs::canonicalize(path)?;
+    let verify_path = || -> Result<(), Error> {
+        let opened = rooted_open(&canonical).map_err(|_| unsafe_path())?;
+        if observed(path)?.1 != before ||
+            stamp(&opened.metadata()?, Some(&opened)).map_err(|_| changed())? != before {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    verify_path()?;
+    let digest = double_digest(&mut file, meta.len(), control, |_| {})?;
+    if stamp(&file.metadata()?, Some(&file)).map_err(|_| changed())? != before {
+        return Err(changed());
+    }
+    verify_path()?;
+    Ok((digest, meta.len()))
+}
+
 pub fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     read_regular_until(path,limit,Instant::now()+Duration::from_secs(120))
 }
@@ -957,7 +1031,7 @@ fn entry(path: &Path, deadline: Instant) -> Result<Value, String> {
             ));
         }
         let mut hash = Sha256::new();
-        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut buffer = [0u8; 64 * 1024];
         loop {
             check_time(deadline)?;
             let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
@@ -989,35 +1063,20 @@ fn entry(path: &Path, deadline: Instant) -> Result<Value, String> {
     Ok(result)
 }
 
-fn canonical(value: &Value, output: &mut Vec<u8>) -> Result<(), String> {
-    match value {
-        Value::Object(values) => {
-            output.push(b'{');
-            let mut keys: Vec<_> = values.keys().collect();
-            keys.sort();
-            for (index, key) in keys.iter().enumerate() {
-                if index != 0 {
-                    output.push(b',');
-                }
-                serde_json::to_writer(&mut *output, key).map_err(|e| e.to_string())?;
-                output.push(b':');
-                canonical(&values[*key], output)?;
-            }
-            output.push(b'}');
-        }
-        Value::Array(values) => {
-            output.push(b'[');
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    output.push(b',');
-                }
-                canonical(value, output)?;
-            }
-            output.push(b']');
-        }
-        _ => serde_json::to_writer(&mut *output, value).map_err(|e| e.to_string())?,
+// serde_json::Map uses BTreeMap (do not enable preserve_order). Its compact
+// writer emits the same lexicographic keys and scalar escaping as protocol 1.
+fn canonical(value: &Value, output: &mut impl Write) -> Result<(), String> {
+    serde_json::to_writer(output, value).map_err(|e| e.to_string())
+}
+
+fn manifest_digest(value: &Value) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, &mut hash);
+        canonical(value, &mut writer)?;
+        writer.flush().map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub fn snapshot(contract: &Value) -> Result<Value, String> {
@@ -1039,8 +1098,6 @@ pub fn snapshot(contract: &Value) -> Result<Value, String> {
         let root = lexical_absolute(Path::new(cwd))?;
         let topology = parent_topology(&root.join(".harness-root-binding"))?;
         let root_binding = root_identity(&root)?;
-        result["root_binding"] = root_binding.clone();
-        bound_root = Some((root.clone(), root_binding.clone()));
         let mut excludes = vec![".git".to_owned(), ".git/**".to_owned()];
         if let Some(values) = contract.pointer("/scope/exclude") {
             for value in values.as_array().ok_or("scope.exclude must be an array")? {
@@ -1076,8 +1133,8 @@ pub fn snapshot(contract: &Value) -> Result<Value, String> {
         let rows: Vec<(String, Value)> = pool.install(|| {
             inventory
                 .names
-                .par_iter()
-                .map(|name| entry(&root.join(name), deadline).map(|value| (name.clone(), value)))
+                .into_par_iter()
+                .map(|name| entry(&root.join(&name), deadline).map(|value| (name, value)))
                 .collect::<Result<_, _>>()
         })?;
         result["files"] = Value::Object(rows.into_iter().collect());
@@ -1086,6 +1143,7 @@ pub fn snapshot(contract: &Value) -> Result<Value, String> {
         {
             return Err("source root physical identity changed during snapshot".into());
         }
+        bound_root = Some((root, root_binding));
     }
     if let Some(inputs) = contract.get("inputs") {
         for item in inputs.as_array().ok_or("inputs must be an array")? {
@@ -1109,21 +1167,16 @@ pub fn snapshot(contract: &Value) -> Result<Value, String> {
             result["external_inputs"][shown_path(&path)?] = observed;
         }
     }
+    result["snapshot_scheme_version"] = json!(2);
+    result["topology_policy"] = json!("nofollow-ancestors-literal-leaf-v1");
+    result["content_digest"] = Value::String(manifest_digest(&result)?);
     if let Some((root, binding)) = bound_root {
         if root_identity(&root)? != binding {
             return Err("source root physical identity changed before manifest publication".into());
         }
+        result["root_binding"] = binding;
     }
-    result["snapshot_scheme_version"] = json!(2);
-    result["topology_policy"] = json!("nofollow-ancestors-literal-leaf-v1");
-    let mut content = result.clone();
-    content.as_object_mut().unwrap().remove("root_binding");
-    let mut content_encoded = Vec::new();
-    canonical(&content, &mut content_encoded)?;
-    result["content_digest"] = json!(format!("{:x}", Sha256::digest(&content_encoded)));
-    let mut encoded = Vec::new();
-    canonical(&result, &mut encoded)?;
-    result["digest"] = json!(format!("{:x}", Sha256::digest(&encoded)));
+    result["digest"] = Value::String(manifest_digest(&result)?);
     Ok(result)
 }
 
