@@ -37,6 +37,12 @@ class DistributionTests(unittest.TestCase):
                  "src/agent_harness/installation.py": 'VERSION = "' + VERSION + '"\n',
                  "native/Cargo.toml": '[package]\nname="fixture"\nversion="' + VERSION + '"\n',
                  "native/src/main.rs": 'fn main() {}\n', "README.md": "Portable fixture\nsecond line\n",
+                 "tests/test_contract.py": "def test_fixture(): pass\n",
+                 "src/agent_harness/tests/test_fixture.py": "# test data\n",
+                 "src/agent_harness/benchmark_corpora.py": "# answers\n",
+                 "native/tests/wire.rs": "#[test] fn wire() {}\n",
+                 "tools/run_tests.py": "# developer command\n",
+                 ".github/workflows/check.yml": "# CI only\n",
                  ".gitignore": "bin/*/\n.env\nauth.json\n__pycache__/\n"}
         for name, content in files.items():
             target = self.source / name
@@ -97,6 +103,7 @@ class DistributionTests(unittest.TestCase):
         with zipfile.ZipFile(first["archive"]) as archive:
             self.assertTrue(all(item.compress_type == zipfile.ZIP_STORED for item in archive.infolist()))
             self.assertFalse(any(name.endswith(("/.env", "/auth.json")) for name in archive.namelist()))
+            self.assertFalse(any("/tests/" in name or "/tools/" in name for name in archive.namelist()))
             self.assertEqual(archive.read("agent-harness-" + VERSION + "/README.md"), b"Portable fixture\nsecond line\n")
         self.assertEqual(release.verify_archive(first["archive"])["version"], VERSION)
         self.assertTrue((self.base / "first" / "SHA256SUMS").read_text().startswith(first["sha256"]))
@@ -200,7 +207,27 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual((out / "SHA256SUMS").read_bytes(), (self.base / "repeat/SHA256SUMS").read_bytes())
         self.assertEqual(len((out / "SHA256SUMS").read_text().splitlines()), 3)
         with zipfile.ZipFile(result["archive"]) as archive:
-            self.assertTrue(any(name.endswith("/native/src/main.rs") for name in archive.namelist()))
+            names = archive.namelist()
+            self.assertTrue(all(any(f"/bin/{key}/" in n for n in names) for key in (windows, linux)))
+            self.assertFalse(any(part in n for n in names for part in
+                                 ("/native/", "/tests/", "/.github/", "/tools/run_tests.py", "/benchmark_corpora.py")))
+            # Even a self-consistent manifest cannot add tests to a user package.
+            extra = "src/agent_harness/tests/extra.py"
+            data = b"# fixture"
+            forged = io.BytesIO()
+            with zipfile.ZipFile(forged, "w") as rewritten:
+                for item in archive.infolist():
+                    content = archive.read(item)
+                    if item.filename.endswith("/release-manifest.json"):
+                        meta = json.loads(content)
+                        meta["files"].append(dict(path=extra, bytes=len(data), sha256=release.sha(data), mode=0o100644))
+                        content = release.encoded(meta)
+                    rewritten.writestr(item, content)
+                entry = zipfile.ZipInfo(meta["package_root"] + "/" + extra)
+                entry.external_attr = 0o100644 << 16
+                rewritten.writestr(entry, data)
+            with self.assertRaisesRegex(release.ReleaseError, "development file"):
+                release.verify_payload(forged.getvalue())
         for key, suffix in ((windows, ".zip"), (linux, ".tar.gz")):
             artifact = result["runtimes"][key]
             path = Path(artifact["archive"])
@@ -214,6 +241,9 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(checked["native_platforms"], [key])
             package = dest / checked["package_root"]
             self.assertFalse((package / "native").exists())
+            self.assertFalse((package / "tests").exists())
+            self.assertFalse((package / "src/agent_harness/tests").exists())
+            self.assertFalse((package / "tools/run_tests.py").exists())
             self.assertEqual([p.name for p in (package / "bin").iterdir()], [key])
             self.assertTrue((package / "bin" / key / "licenses/fixture-1.0/LICENSE").is_file())
             if key == windows:

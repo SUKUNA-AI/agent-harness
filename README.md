@@ -96,7 +96,7 @@ Git clone и автоматический GitHub «Source code ZIP» содер�
 готовых бинарников. Для сборки helper из Git нужны Rust **1.90.0**, Cargo и
 C toolchain; при использовании готового bundle они не нужны.
 
-Для 1.8.0 используйте полный архив или сборку для вашей платформы. Сравните контрольную сумму с `SHA256SUMS` командой `sha256sum agent-harness-1.8.0.zip` в Linux или `Get-FileHash .\agent-harness-1.8.0.zip -Algorithm SHA256` в PowerShell.
+Для 1.8.0 выберите сборку под вашу платформу или общий ZIP с обеими платформами. Все пользовательские архивы исключают тесты Harness и инструменты разработки. Для работы над самим Harness и запуска его тестов используйте клон Git. Сравните контрольную сумму с `SHA256SUMS` командой `sha256sum agent-harness-1.8.0.zip` в Linux или `Get-FileHash .\agent-harness-1.8.0.zip -Algorithm SHA256` в PowerShell.
 Распакуйте пакет **в постоянный каталог**: профиль будет ссылаться на его файлы.
 Состав, source revision и проверки указаны в `release-manifest.json` и
 `VERIFICATION.json`. Не подменяйте бинарник bundle файлом от другой версии.

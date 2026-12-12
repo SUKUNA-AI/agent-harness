@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import stat
 import subprocess
@@ -32,7 +33,7 @@ PLATFORM = re.compile(r"(?:linux|windows|macos)-(?:x86_64|aarch64)")
 RUNTIME_FORMATS = {"windows-x86_64": ".zip", "linux-x86_64": ".tar.gz"}
 RUNTIME_DIRS = ("adapters/codex/", "integrations/", "policies/", "profiles/", "roles/", "schemas/",
                 "skills/", "src/agent_harness/", "templates/", "workflows/")
-RUNTIME_FILES = {"pyproject.toml", "SETUP_RU.md", "LICENSE", "NOTICE", "tools/harness.py",
+RUNTIME_FILES = {"pyproject.toml", "setup.py", "MANIFEST.in", "README.md", "SETUP_RU.md", "LICENSE", "NOTICE", "tools/harness.py",
                  "tools/harness_mcp.py", "tools/session.py"}
 DENIED_NAMES = {"auth.json", "credentials.json", "machine.json", "harness-machine.json", ".env"}
 DENIED_PARTS = {".git", "__pycache__", ".venv", ".test-tmp", "private", "runs", "backups"}
@@ -305,29 +306,58 @@ def build_release(root, output_dir, *, required_platforms=(), source_only=False)
     base = {"schema_version": 1, "version": version, "source_revision": revision,
             "source_epoch": epoch, "package_root": package, "native_platforms": platforms,
             "kind": "source" if source_only else "portable"}
-    full = write_archive(output_dir, package + ("-source" if source_only else "") + ".zip", base, files)
+    if platforms:
+        base["native_source_digest"] = native_source_identity(files)[0]
+    files = distribution_files(files, platforms)
+    suffix = "-source" if source_only else ("" if set(platforms) == set(RUNTIME_FORMATS) else "-portable-" + "-".join(platforms))
+    full = write_archive(output_dir, package + suffix + ".zip", base, files)
     runtimes = {}
     for key in platforms:
         if key in RUNTIME_FORMATS:
-            runtime = {name: item for name, item in files.items() if runtime_path(name, key)}
-            manifest = {**base, "kind": "runtime", "native_platforms": [key],
-                        "native_source_digest": native_source_identity(files)[0]}
+            runtime = {name: item for name, item in files.items() if runtime_path(name, [key])}
+            manifest = {**base, "kind": "runtime", "native_platforms": [key]}
             filename = package + "-" + key + RUNTIME_FORMATS[key]
             runtimes[key] = write_archive(output_dir, filename, manifest, runtime)
     checksums = b"".join(checksum_line(artifact) for artifact in [full, *runtimes.values()])
     _write_once(output_dir / "SHA256SUMS", checksums)
     return {"status": "built", "version": version, "source_revision": revision, **full,
             "native_platforms": platforms, "kind": base["kind"], "runtimes": runtimes,
-            "reproducibility": "Git blobs, verified native bytes, fixed metadata; stored full ZIP; compact archives require the same compressor"}
+            "reproducibility": "Git blobs, verified native bytes, fixed metadata; compressed archives require the same compressor"}
 
 
-def runtime_path(name, key):
-    # Runtime instructions link to operational guides. Keep those, without
-    # historical release notes, generated diagrams, test fixtures or compilers.
-    path = PurePosixPath(name)
-    return (name in RUNTIME_FILES or name.startswith(RUNTIME_DIRS) or name.startswith(f"bin/{key}/")
+def developer_path(name):
+    path = PurePosixPath(name.casefold())
+    return bool(set(path.parts) & {"tests", "test", "__tests__", "fixtures", ".github", "__pycache__"}
+            or path.name.startswith(("test_", "fake_")) or path.name.endswith(("_test.py", ".pyc"))
+            or path.name in {"benchmark_corpora.py", "run_tests.py", "qualify_profiles.py"})
+
+
+def runtime_path(name, platforms):
+    """One allowlist for the Python-only, cross-platform and single-platform packages."""
+    if developer_path(name):
+        return False
+    path = PurePosixPath(name.casefold())
+    return (name in RUNTIME_FILES or name.startswith(RUNTIME_DIRS)
+            or any(name.startswith(f"bin/{key}/") for key in platforms)
             or path.parent == PurePosixPath("docs") and path.suffix == ".md"
-            and not path.name.startswith("RELEASE_NOTES"))
+            and not path.name.startswith(("release_notes", "bench_", "task_flow_", "development", "documentation_map")))
+
+
+def distribution_files(files, platforms):
+    selected = {name: item for name, item in files.items() if runtime_path(name, platforms)}
+    # Keep guides readable offline. Links to developer-only files become plain labels.
+    for name, (data, mode) in selected.items():
+        if not name.endswith(".md") or not (name.startswith(("docs/", "integrations/")) or "/" not in name):
+            continue
+        def local_link(match):
+            target = match[2].split("#", 1)[0]
+            if not target or ":" in target:
+                return match[0]
+            dest = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+            return match[0] if dest in selected else match[1] + " (в репозитории)"
+        text = re.sub(r"!?\[([^\]\n]+)\]\(([^)\s]+)\)", local_link, data.decode("utf-8"))
+        selected[name] = text.encode("utf-8"), mode
+    return selected
 
 
 def checksum_line(artifact):
@@ -349,7 +379,7 @@ def write_archive(output_dir, filename, metadata, files):
                     item.size, item.mode, item.mtime = len(data), stat.S_IMODE(mode), epoch
                     archive.addfile(item, io.BytesIO(data))
     else:
-        compression = zipfile.ZIP_DEFLATED if manifest["kind"] == "runtime" else zipfile.ZIP_STORED
+        compression = zipfile.ZIP_STORED if manifest["kind"] == "source" else zipfile.ZIP_DEFLATED
         date = datetime.fromtimestamp(max(epoch, 315532800), timezone.utc)
         date_tuple = (date.year, date.month, date.day, date.hour, date.minute, date.second // 2 * 2)
         with zipfile.ZipFile(stream, "w") as archive:
@@ -419,7 +449,7 @@ def verify_payload(payload, *, extract_to=None):
     manifest = json.loads(members[manifest_name][0])
     required = {"schema_version", "version", "source_revision", "source_epoch", "package_root", "native_platforms", "kind", "files"}
     kind = manifest["kind"]
-    if kind == "runtime":
+    if kind in {"portable", "runtime"}:
         required.add("native_source_digest")
     if (set(manifest) != required or manifest["schema_version"] != 1 or manifest["package_root"] != package
             or kind not in {"source", "portable", "runtime"}):
@@ -444,15 +474,12 @@ def verify_payload(payload, *, extract_to=None):
     if (platforms != actual or any(not PLATFORM.fullmatch(key) for key in platforms)
             or (kind == "source") != (not platforms)):
         raise ReleaseError("Distribution native platform mismatch")
-    if kind == "runtime":
-        if (len(platforms) != 1 or platforms[0] not in RUNTIME_FORMATS
-                or any(not runtime_path(name, platforms[0]) for name in files)):
-            raise ReleaseError("Invalid runtime inventory")
-        fingerprint, sources = manifest["native_source_digest"], None
-    else:
-        fingerprint, sources = native_source_identity(files)
+    if kind == "runtime" and (len(platforms) != 1 or platforms[0] not in RUNTIME_FORMATS):
+        raise ReleaseError("Invalid runtime inventory")
+    if any(not runtime_path(name, platforms) for name in files):
+        raise ReleaseError("Unexpected development file in distribution")
     for key in platforms:
-        validate_bundle(files, key, version, fingerprint, sources)
+        validate_bundle(files, key, version, manifest["native_source_digest"])
     if extract_to is not None:
         extract_verified(members, extract_to)
     return {"status": "verified", "version": version, "source_revision": manifest["source_revision"],
@@ -554,7 +581,7 @@ def main(argv=None):
     parser.add_argument("--source-root", type=Path, default=ROOT)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--require-platform", action="append", default=[])
-    parser.add_argument("--source-only", action="store_true", help="Explicit source artifact without native bundles; not a full portable release")
+    parser.add_argument("--source-only", action="store_true", help="Python-only runtime without native bundles or development files")
     parser.add_argument("--skip-smoke", action="store_true", help="Build/integrity check only; extracted installer acceptance remains not_run")
     parser.add_argument("--verify", type=Path, help="Verify an existing artifact instead of building")
     args = parser.parse_args(argv)

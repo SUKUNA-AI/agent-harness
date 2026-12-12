@@ -22,10 +22,32 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: python tools/release_check.py
+      - if: matrix.shard == 1
+        run: python tools/release_check.py
       - run: python tools/run_tests.py --shard ${{ matrix.shard }} --shards 4
-      - run: python -m pip install --disable-pip-version-check "mcp==2.3.0"
-      - run: python -I -B tools/check_mcp.py
+      - if: matrix.shard == 1
+        run: python -m pip install --disable-pip-version-check "mcp==2.3.0"
+      - if: matrix.shard == 1
+        run: python -I -B tools/check_mcp.py
+      - name: Keep developer fixtures out of Python distributions
+        if: matrix.shard == 1 && matrix.python == '3.13'
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check build
+          python -m build --outdir .test-tmp/packages
+          python -I -B - <<'PY'
+          from pathlib import Path
+          import sys, tarfile, zipfile
+          sys.path.insert(0, "tools")
+          from build_release import developer_path
+          files = list(Path(".test-tmp/packages").iterdir())
+          assert len(files) == 2 and {p.suffix for p in files} == {".whl", ".gz"}
+          for path in files:
+              with (zipfile.ZipFile(path) if path.suffix == ".whl" else tarfile.open(path)) as pkg:
+                  names = pkg.namelist() if path.suffix == ".whl" else pkg.getnames()
+                  assert not any(developer_path(n) for n in names)
+                  assert any(n.endswith("agent_harness/cli.py") for n in names)
+          PY
   native:
     strategy:
       fail-fast: false
@@ -41,33 +63,22 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Early rollback, recovery and benchmark contracts
-        shell: python {0}
-        run: |
-          import sys
-          import unittest
-          sys.path[:0] = ["src", "tests"]
-          names = [
-              "test_boundary_spec.InstallationBoundaryTests.test_hooks_foreign_handler_idempotence_and_rollback",
-              "test_hook_adoption.HookAdoptionTests.test_addressed_rollback_preserves_new_user_group_and_restores_legacy",
-              "test_execution_durability.ExecutionDurabilityTests.test_successful_terminal_event_without_process_tree_cleanup_cannot_integrate",
-              "test_execution_durability.ExecutionDurabilityTests.test_cleanup_fixture_does_not_mask_pre_exec_failure",
-              "test_benchmark_runner.BenchmarkRunnerTests.test_full_cohort_executes_existing_engines_and_never_replays_completed_trials",
-              "test_managed_scheduling.ManagedSchedulingTests.test_managed_recovery_resumes_exact_workers_and_reconciles_already_applied_patch",
-              "test_managed_scheduling.ManagedSchedulingTests.test_fixture_diagnostic_keeps_the_exact_ownership_error",
-              "test_execution_durability.ExecutionDurabilityTests.test_integration_faults_reconcile_pre_post_and_completion_without_replay",
-              "test_managed_scheduling.ManagedSchedulingTests.test_recovery_rejects_foreign_worker_or_staging_before_any_model_spawn",
-              "test_managed_scheduling.ManagedSchedulingTests.test_all_recovery_variants_keep_child_live_during_delayed_bind",
-              "test_managed_process_fixture.ManagedFixturePublicationTests.test_real_child_consumes_only_a_closed_binding_marker",
-              "test_work_cli.WorkCLITests.test_cli_stop_cancels_live_owned_process_and_watch_reports_failure",
-              "test_work_cli.WorkCLITests.test_cli_cancellation_fixture_remains_live_during_a_slow_stop_request",
-          ]
-          result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromNames(names))
-          raise SystemExit(not result.wasSuccessful())
       - run: rustup toolchain install 1.90.0 --profile minimal
       - run: cargo +1.90.0 test --release --manifest-path native/Cargo.toml --locked
         working-directory: .
       - run: python tools/build_native.py
+      - name: Native stream, Lua limits and batch hashing
+        env:
+          AGENT_HARNESS_BACKEND: native
+        shell: python {0}
+        run: |
+          import sys, unittest
+          sys.path[:0] = ["src", "tests"]
+          from test_profiles_18 import ProfileTests
+          suite = unittest.TestSuite(ProfileTests(name) for name in
+                                     ("test_real_native_worker_and_lua_limits", "test_batch_hash_bounds_and_order"))
+          r = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(int(not r.wasSuccessful() or bool(r.skipped) or r.testsRun != 2))
       - name: Compiled LSP transport containment and protocol
         shell: python {0}
         run: |

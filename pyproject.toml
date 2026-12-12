@@ -18,6 +18,7 @@ agent-harness-session = "agent_harness.native_session:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+exclude = ["tests", "tests.*", "*.tests", "*.tests.*", "*.fixtures", "*.fixtures.*"]
 
 [tool.setuptools.package-data]
 agent_harness = ["schemas/*.json", "_vendor/pyyaml-manifest.json", "_vendor/yaml/LICENSE"]
