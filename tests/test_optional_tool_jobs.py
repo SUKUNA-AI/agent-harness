@@ -140,6 +140,23 @@ class OptionalToolJobTests(unittest.TestCase):
             run_document_job(self.document_job(max_input_bytes=1))
         self.assertEqual(list(self.private.iterdir()), [])
 
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 input aliases")
+    def test_document_aliases_preserve_input_boundary(self):
+        from test_path_identity import short_path
+        source = self.source.resolve()
+        alias = short_path(source)
+        if alias == source:
+            self.skipTest("8.3 aliases disabled on this volume")
+        outside = self.root / "outside.txt"
+        outside.write_bytes(self.document.read_bytes())
+        job = replace(self.document_job(), input_root=source)
+        with self.assertRaisesRegex(HarnessError, "below its input root"):
+            run_document_job(replace(job, input_path=short_path(outside)))
+        self.assertEqual(list(self.private.iterdir()), [])
+        receipt = run_document_job(replace(job, input_path=alias / self.document.name))
+        self.assertEqual(receipt["status"], "COMPLETED", receipt)
+        self.assertEqual(Path(receipt["input"]["path"]), self.document.resolve())
+
     def test_converter_version_mismatch_is_not_a_conversion(self):
         receipt = run_document_job(replace(self.document_job(), tool_version="wrong version"))
         self.assertEqual(receipt["status"], "FAILED", receipt)

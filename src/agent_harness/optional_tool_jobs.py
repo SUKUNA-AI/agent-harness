@@ -25,7 +25,7 @@ import uuid
 
 from .codex_execution import _stop_owned_tree, sanitized
 from .core import HarnessError, digest, file_hash, now, process_identity
-from .file_io import read_regular_file
+from .file_io import canonical_directory, read_regular_file
 from .runner import _start_contained
 from .supervisor_store import _mkdir, _ordinary, _parents, atomic_write
 from .tool_profiles import _check_credential_argv
@@ -300,7 +300,13 @@ def run_document_job(job: DocumentJob):
     root = _directory(job.input_root)
     output_root = _output_root(job.output_root, root)
     source = Path(job.input_path)
-    if not source.is_absolute() or ".." in source.parts or root not in source.parents:
+    if not source.is_absolute() or ".." in source.parts:
+        raise HarnessError("Document input must be declared below its input root")
+    if os.name == "nt" and root not in source.parents:
+        # Windows TEMP can spell the same parent with an 8.3 alias. Expand
+        # only checked directories, keeping the leaf visible to _ordinary.
+        source = canonical_directory(source.parent) / source.name
+    if root not in source.parents:
         raise HarnessError("Document input must be declared below its input root")
     _parents(source)
     _ordinary(source)
