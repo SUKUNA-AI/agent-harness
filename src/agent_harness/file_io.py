@@ -5,6 +5,8 @@ checks are not a filesystem sandbox or a lock against an external file writer.
 """
 from __future__ import annotations
 
+import hashlib
+from io import BytesIO
 import os
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
@@ -300,18 +302,54 @@ def _stamp(info, *, cross_api=False):
     return value if cross_api else (*value, info.st_ctime_ns)
 
 
+_BLOCK = 256 * 1024
+
+
 def _read_bounded(fd, limit):
-    chunks, total = [], 0
-    while total <= limit:
-        chunk = os.read(fd, min(65536, limit + 1 - total))
+    # Size comes from the pinned regular file, never from a caller's (possibly
+    # much larger) budget. In the ordinary case os.read returns the final bytes
+    # directly. Handle short reads without retaining a list of all chunks.
+    data = os.read(fd, limit) if 0 < limit <= 0x7fffffff else b""
+    if len(data) < limit:
+        with BytesIO() as output:
+            output.write(data)
+            del data
+            while output.tell() < limit:
+                chunk = os.read(fd, min(_BLOCK, limit - output.tell()))
+                if not chunk:
+                    break
+                output.write(chunk)
+            data = output.getvalue()
+    if len(data) != limit or os.read(fd, 1):
+        raise FileReadError("File input changed while reading or exceeds its byte limit")
+    return data
+
+
+def _matches_bytes(fd, data):
+    position = 0
+    while position < len(data):
+        chunk = os.read(fd, min(_BLOCK, len(data) - position))
+        if not chunk or chunk != data[position:position + len(chunk)]:
+            return False
+        position += len(chunk)
+    return not os.read(fd, 1)
+
+
+def _hash_bounded(fd, size):
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = os.read(fd, min(_BLOCK, remaining))
         if not chunk:
-            break
-        chunks.append(chunk)
-        total += len(chunk)
-    return b"".join(chunks)
+            raise FileReadError("File input changed during content verification")
+        digest.update(chunk)
+        remaining -= len(chunk)
+    if os.read(fd, 1):
+        raise FileReadError("File input changed during content verification")
+    return digest.hexdigest()
 
 
-def _read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False, *, parent) -> bytes | None:
+def _read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False, *, parent, hash_only=False) -> bytes | str | None:
     """Read a file of at most max_bytes; only a missing path may produce None.
 
     O_NONBLOCK prevents a raced FIFO from blocking before fstat rejects it.
@@ -340,14 +378,13 @@ def _read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False, *, p
         _regular(opened, path)
         if _stamp(before, cross_api=True) != _stamp(opened, cross_api=True):
             raise FileReadError(f"File input changed before reading: {path}")
-        data = _read_bounded(fd, max_bytes)
+        data = (_hash_bounded if hash_only else _read_bounded)(fd, opened.st_size)
         after = os.fstat(fd)
-        if len(data) > max_bytes:
-            raise FileReadError(f"File input changed while reading or exceeds its byte limit: {path}")
         verified = after
         if _VERIFY_CONTENT:
             os.lseek(fd, 0, os.SEEK_SET)
-            if _read_bounded(fd, max_bytes) != data:
+            matches = _hash_bounded(fd, opened.st_size) == data if hash_only else _matches_bytes(fd, data)
+            if not matches:
                 raise FileReadError(f"File input changed during content verification: {path}")
             verified = os.fstat(fd)
         last = path.lstat()
@@ -362,11 +399,21 @@ def _read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False, *, p
         os.close(fd)
 
 
-def read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False) -> bytes | None:
+def _anchored_read(path, max_bytes, missing_ok, *, hash_only):
     try:
         with ParentDirectory(path) as parent:
-            return _read_regular_file(Path(path), max_bytes, missing_ok, parent=parent)
+            return _read_regular_file(Path(path), max_bytes, missing_ok, parent=parent, hash_only=hash_only)
     except FileNotFoundError:
         if missing_ok:
             return None
         raise
+
+
+def read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False) -> bytes | None:
+    """Return verified bytes without a second file-sized allocation."""
+    return _anchored_read(path, max_bytes, missing_ok, hash_only=False)
+
+
+def hash_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False) -> str | None:
+    """SHA-256 hex of two matching, bounded passes under the same bindings."""
+    return _anchored_read(path, max_bytes, missing_ok, hash_only=True)

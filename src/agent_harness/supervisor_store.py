@@ -6,6 +6,7 @@ This is not an OS sandbox against another process running as the same user.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ import threading
 import uuid
 
 from .core import HarnessError, _os_lock, identity_alive, now, process_identity
-from .file_io import read_regular_file, ParentDirectory
+from .file_io import hash_regular_file, read_regular_file, ParentDirectory
 from . import strict_yaml
 
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
@@ -134,6 +135,55 @@ CHECKPOINT_SCHEMA = {"type": "object", "required": ["schema_version", "generatio
 RECOVERY_SCHEMA = {"type": "object", "required": ["schema_version", "status", "original_sha256", "prefix_sha256", "archive", "discarded_bytes", "complete_events", "timestamp"], "properties": {"schema_version": {"const": 1}, "status": {"const": "RECOVERY_REQUIRED"}, "original_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "prefix_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "archive": {"type": "string", "pattern": "^journal/interrupted-[a-f0-9]{32}\\.jsonl$"}, "discarded_bytes": {"type": "integer", "minimum": 1}, "complete_events": {"type": "integer", "minimum": 0}, "timestamp": {"type": "string", "format": "utc"}}}
 
 
+# Bound retention independently of the upper limit on journal size. Never
+# expose a cached mutable subtree to callers, including checkpoint recovery.
+_REPLAY_BYTES = 4 * 1024 * 1024
+_REPLAY_NODES = 250_000
+
+
+def _copy_rows(rows, *, limit=None):
+    nodes = 0
+
+    def clone(value):
+        nonlocal nodes
+        nodes += 1
+        if type(value) is dict:
+            nodes += len(value)  # string keys
+            return {key: clone(child) for key, child in value.items()}
+        if type(value) is list:
+            return [clone(child) for child in value]
+        return value
+
+    result = []
+    for row in rows:
+        result.append(clone(row))
+        if limit is not None and nodes > limit:
+            return None
+    return result
+
+
+@dataclass(frozen=True)
+class _Replay:
+    size: int
+    sha256: bytes
+    schema_digest: str
+    rows: list
+
+
+class _JournalRows(list):
+    """Carry the exact schema of this decode to the in-memory proof."""
+    def __init__(self, schema):
+        super().__init__()
+        self.schema_digest = _digest(schema)
+
+
+def _journal_schema():
+    try:
+        return strict_yaml._schema(JOURNAL_READ_SCHEMA)
+    except ValueError as error:
+        raise HarnessError("Corrupt journal record 1") from error
+
+
 class SupervisorStore:
     def __init__(self, root, state_schema=None, *, create=True):
         self.root = Path(os.path.abspath(root))
@@ -144,13 +194,11 @@ class SupervisorStore:
         self.state_schema = state_schema
         self._lease = None
         self._mutex = threading.RLock()
-        # Only a bounded head summary is cached, never caller-owned records.
-        # Every reuse checks the complete physical mutation stamp under lease.
-        # Explicit replay/resume always validates the entire immutable prefix.
-        self._journal_head = None
         # Windows st_ctime is creation time; POSIX timestamps can coalesce too.
-        # Retain bounded SHA256 state, never journal rows, and prove the actual
-        # bytes before reusing a parsed head, even when metadata is unchanged.
+        # Every reuse proves the actual bytes, even on a metadata hit.
+        self._journal_head = None
+        self._replay = None
+        self._projection_proofs = set()
         self._journal_content_hash = None
         self._snapshot_depth = 0
         self._prepared_writes = {}
@@ -174,6 +222,24 @@ class SupervisorStore:
         path = self.path(relative)
         _parents(path)
         return strict_yaml.load(path, schema)
+
+    def projection_matches(self, raw, expected, schema):
+        """Memoize only successful comparisons, never the physical read.
+
+        All three inputs matter. A projection copied from another receipt, a
+        changed schema or an edit with identical timestamps requires parsing.
+        """
+        schema = strict_yaml._schema(schema)
+        proof = (hashlib.sha256(raw).digest(), _digest(expected), _digest(schema))
+        with self._mutex:
+            if proof in self._projection_proofs:
+                return True
+            if _digest(strict_yaml.loads(raw, schema)) != proof[1]:
+                return False
+            if len(self._projection_proofs) >= 4096:
+                self._projection_proofs.clear()
+            self._projection_proofs.add(proof)
+            return True
 
     def write(self, relative, value, schema=None, exclusive=False):
         path = self.path(relative)
@@ -306,19 +372,46 @@ class SupervisorStore:
             raise HarnessError("Journal changed during capture")
         return after, raw
 
-    def _validate_journal(self, stamp, raw):
+    def _validate_journal(self, stamp, raw, *, fresh=False):
         """Validate the captured generation, never a later filesystem head."""
         if stamp is None:
-            self._journal_head = self._journal_content_hash = None
+            self._journal_head = self._journal_content_hash = self._replay = None
             return []
-        records = self._decode_events(raw)
+        content = hashlib.sha256(raw)
+        # A foreign append, replacement or observed metadata change still
+        # forces a full replay. Our own durable appends update the head stamp.
+        trusted = self._journal_head is not None and self._journal_head[0] == stamp
+        proof = self._replay if trusted and not fresh else None
+        if proof and proof.size <= len(raw):
+            prefix = content if proof.size == len(raw) else hashlib.sha256(memoryview(raw)[:proof.size])
+            schema = _journal_schema()
+            if prefix.digest() != proof.sha256 or _digest(schema) != proof.schema_digest:
+                proof = None
+        else:
+            proof = None
+        if proof:
+            records = _copy_rows(proof.rows)
+            # Version 2 also uses operation-specific schemas outside the
+            # journal envelope. Keep checking those on every replay.
+            for record in records:
+                if record["schema_version"] == 2:
+                    _event_version(record["payload"], 2)
+            if proof.size < len(raw):
+                self._extend_events(records, raw, proof.size, schema)
+            schema_digest = proof.schema_digest
+        else:
+            records = self._decode_events(raw)
+            schema_digest = records.schema_digest if records else None
         previous = self._journal_head
         if previous is not None and previous[1] and (len(records) < previous[1] or records[previous[1]-1]["hash"] != previous[2]):
             raise HarnessError("Validated journal prefix changed; recovery required")
         self._journal_head = ((stamp, len(records), records[-1]["hash"] if records else "0" * 64,
                               sum(r["payload"].get("kind") == "checkpoint" for r in records)) if stamp else None)
-        self._journal_content_hash = hashlib.sha256(raw) if stamp else None
-        return records
+        self._journal_content_hash = content
+        if not proof or proof.size != len(raw):
+            retained = _copy_rows(records, limit=_REPLAY_NODES) if records and len(raw) <= _REPLAY_BYTES else None
+            self._replay = _Replay(len(raw), content.digest(), schema_digest, retained) if retained else None
+        return list(records)
 
     def events(self):
         with self._mutex:
@@ -364,31 +457,41 @@ class SupervisorStore:
         so its established representation must remain unchanged.
         """
         expected = self._journal_content_hash if expected is None else expected
-        return (expected is not None and hashlib.sha256(
-            read_regular_file(path, max_bytes=MAX_JOURNAL_BYTES)).digest() == expected.digest())
+        return expected is not None and hash_regular_file(path, max_bytes=MAX_JOURNAL_BYTES) == expected.hexdigest()
 
     @staticmethod
     def _decode_events(raw):
-        if raw and not raw.endswith(b"\n"):
+        if not raw:
+            return []
+        schema = _journal_schema()
+        result = _JournalRows(schema)
+        SupervisorStore._extend_events(result, raw, 0, schema)
+        return result
+
+    @staticmethod
+    def _extend_events(result, raw, offset, schema):
+        if not raw.endswith(b"\n"):
             raise HarnessError("Torn journal tail: recovery required; refusing blind replay")
-        result, previous = [], "0" * 64
-        for index, line in enumerate(raw.splitlines(), 1):
-            if not line or len(line) > strict_yaml.MAX_BYTES:
+        previous = result[-1]["hash"] if result else "0" * 64
+        while offset < len(raw):
+            end = raw.index(b"\n", offset)
+            stop = end - 1 if end > offset and raw[end - 1] == 13 else end
+            if not 0 < stop - offset <= strict_yaml.MAX_BYTES:
                 raise HarnessError("Invalid or oversized journal record")
+            index = len(result) + 1
             try:
-                if index == 1:
-                    schema = strict_yaml._schema(JOURNAL_READ_SCHEMA)
-                record = strict_yaml.loads(line, schema)
-            except (ValueError, UnicodeError) as error:
+                record = strict_yaml.loads(raw[offset:stop], schema, json_line=True)
+                expected = dict(record)
+                _event_version(record["payload"], record["schema_version"])
+                expected.pop("hash")
+                actual = _digest(expected)
+            except (ValueError, KeyError, TypeError) as error:
                 raise HarnessError("Corrupt journal record " + str(index)) from error
-            expected = dict(record)
-            _event_version(record["payload"], record["schema_version"])
-            expected.pop("hash")
-            if record["sequence"] != index or record["previous_hash"] != previous or _digest(expected) != record["hash"]:
+            if record["sequence"] != index or record["previous_hash"] != previous or actual != record["hash"]:
                 raise HarnessError("Journal sequence/hash chain mismatch")
             previous = record["hash"]
             result.append(record)
-        return result
+            offset = end + 1
 
     def repair_torn_tail(self):
         """Archive a demonstrably truncated final record, requiring reconciliation.
@@ -408,7 +511,7 @@ class SupervisorStore:
                 return {"status": "no_repair_needed", "recovery_required": self.path("recovery-required.yaml").exists()}
             offset = raw.rfind(b"\n") + 1
             prefix, tail = raw[:offset], raw[offset:]
-            records = self._validate_journal(captured_stamp, prefix)
+            records = self._validate_journal(captured_stamp, prefix, fresh=True)
             try:
                 text = tail.decode("utf-8")
             except UnicodeDecodeError as error:
@@ -514,9 +617,10 @@ class SupervisorStore:
             strict_yaml.validate(state, self.state_schema or {"type": "object", "additionalProperties": True})
             if not isinstance(reason, str) or not reason:
                 raise HarnessError("Checkpoint reason is required")
-            generation = self._head()[3] + 1
+            head = self._head()
+            generation = head[3] + 1
             payload = {"kind": "checkpoint", "generation": generation, "state": state, "state_digest": _digest(state), "reason": reason, "owner": owner, "attempt_id": attempt_id}
-            prepared_event = self._prepare_event(payload)
+            prepared_event = self._prepare_event(payload, head=head)
             event = prepared_event[1]
             checkpoint = {"schema_version": 1, "generation": generation, "event_id": event["event_id"], "journal_hash": event["hash"], "state_digest": payload["state_digest"], "state": state, "reason": reason, "owner": owner, "attempt_id": attempt_id, "timestamp": event["timestamp"]}
             writes = [(f"checkpoints/{generation:06d}.yaml", checkpoint, CHECKPOINT_SCHEMA, True),
@@ -561,7 +665,7 @@ class SupervisorStore:
                 with self._snapshot():
                     checkpoint_raw = read_regular_file(self.path(name), max_bytes=strict_yaml.MAX_BYTES, missing_ok=True)
                 if checkpoint_raw is not None:
-                    if strict_yaml.loads(checkpoint_raw, CHECKPOINT_SCHEMA) != expected:
+                    if not self.projection_matches(checkpoint_raw, expected, CHECKPOINT_SCHEMA):
                         raise HarnessError("Immutable checkpoint differs from journal")
                 elif not read_only:
                     writes.append((name, expected, CHECKPOINT_SCHEMA, True))

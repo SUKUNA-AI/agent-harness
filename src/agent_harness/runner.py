@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 from pathlib import Path
 import ctypes
+from io import BytesIO
 import json
 import os
 import re
@@ -176,17 +177,58 @@ def _start_contained(argv, cwd=None, *, env=None, stdin=subprocess.DEVNULL):
         raise
 
 
-def _contained_capture(argv, *, cwd=None, timeout=10, env=None):
-    """Use the same tree containment for version probes and scope adapters."""
+class CaptureLimitExceeded(OSError):
+    """Refuse an incomplete probe or adapter result on either output pipe."""
+
+
+def _contained_capture(argv, *, cwd=None, timeout=10, env=None, max_bytes=16 * 1024 * 1024):
+    """Capture a bounded number of bytes per stream under tree containment."""
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a nonnegative integer")
     process, job = _start_contained(argv, cwd, **({"env": env} if env is not None else {}))
-    try:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    finished = threading.Event()
+    lock = threading.Lock()
+    streams = {}
+    errors = []
+
+    def drain(name, source):
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _terminate(process, job)
-            process.communicate(timeout=5)
-            raise
-        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+            with source, BytesIO() as data:
+                while True:
+                    chunk = source.read1(min(65536, max_bytes + 1 - data.tell()))
+                    if not chunk:
+                        break
+                    if data.tell() + len(chunk) > max_bytes:
+                        raise CaptureLimitExceeded(f"Contained {name} exceeds {max_bytes} byte limit")
+                    data.write(chunk)
+                with lock:
+                    streams[name] = data.getvalue()
+                    if len(streams) == 2:
+                        finished.set()
+        except BaseException as error:
+            with lock:
+                errors.append(error)
+                finished.set()
+
+    def remaining():
+        return None if deadline is None else max(0, deadline - time.monotonic())
+
+    readers = []
+    try:
+        for name in ("stdout", "stderr"):
+            reader = threading.Thread(target=drain, args=(name, getattr(process, name)), daemon=True)
+            reader.start()
+            readers.append(reader)
+        if not finished.wait(remaining()):
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if errors:
+            raise errors[0]
+        process.wait(timeout=remaining())
+        return subprocess.CompletedProcess(argv, process.returncode, streams["stdout"], streams["stderr"])
+    except BaseException:
+        _terminate(process, job)
+        raise
     finally:
         job.close()
         if os.name != "nt":
@@ -194,6 +236,10 @@ def _contained_capture(argv, *, cwd=None, timeout=10, env=None):
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        for reader in readers:
+            reader.join(timeout=1)
+        for name in ("stdout", "stderr")[len(readers):]:
+            getattr(process, name).close()
 
 
 def _check(contract, check_id):

@@ -6,13 +6,13 @@ are deliberately not replayed by recovery.
 """
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 import uuid
 
 from . import __version__, telemetry
 from .core import HarnessError, digest, now
-from .strict_yaml import _schema, validate
+from .file_io import hash_regular_file, read_regular_file
+from .strict_yaml import MAX_BYTES, _schema, validate
 
 SCHEMA = "execution-receipt.schema.json"
 REQUIRED_PAYLOAD = {
@@ -66,7 +66,6 @@ def schema_for_record(record):
 
 def _catalog_artifacts(supervisor, artifacts, *, kind="opencode_catalog"):
     """Pin ordinary run-owned runtime catalogs; never accept a path-only claim."""
-    from .file_io import read_regular_file
     if kind not in {"opencode_catalog", "codex_catalog"}:
         raise HarnessError("Unsupported native tool catalog backend")
     if not isinstance(artifacts, list) or not 1 <= len(artifacts) <= 64:
@@ -92,8 +91,7 @@ def _catalog_artifacts(supervisor, artifacts, *, kind="opencode_catalog"):
         if relative in seen:
             raise HarnessError("Duplicate tool catalog artifact path")
         seen.add(relative)
-        raw = read_regular_file(path, max_bytes=2 * 1024 * 1024)
-        if hashlib.sha256(raw).hexdigest() != artifact["sha256"]:
+        if hash_regular_file(path, max_bytes=2 * 1024 * 1024) != artifact["sha256"]:
             raise HarnessError("Tool catalog artifact digest mismatch")
         result.append({"kind": kind, "path": relative, "sha256": artifact["sha256"]})
     return result
@@ -199,8 +197,10 @@ class ExecutionReceipts:
             if record["run_id"] != state["run_id"] or record["task_id"] != state["task_id"]:
                 raise HarnessError("Execution receipt subject binding mismatch")
             name = "receipts/" + record_id + ".yaml"
-            if self.store.path(name).exists():
-                if self.store.read(name, schema) != record:
+            path = self.store.path(name)
+            if path.exists() or path.is_symlink():
+                raw = read_regular_file(path, max_bytes=MAX_BYTES)
+                if not self.store.projection_matches(raw, record, schema):
                     raise HarnessError("Execution receipt projection integrity conflict")
             elif repair:
                 self.store.write(name, record, schema_for_record(record), exclusive=True)
@@ -298,10 +298,9 @@ class ExecutionReceipts:
         dispatch = ("not_dispatched_proven" if no_dispatch else "started_observed" if result.get("process_tree_stopped") is False else
             "finished_observed" if status in {"completed", "failed", "cancelled", "timed_out"} else
             "started_observed" if result.get("turn_started") else "possibly_dispatched")
-        from .file_io import read_regular_file
         logs = {key: result.get("logs", {}).get(key) for key in ("stdout", "stderr")}
         for stream in ("stdout", "stderr"):
-            logs[stream + "_digest"] = hashlib.sha256(read_regular_file(logs[stream])).hexdigest() if logs[stream] else None
+            logs[stream + "_digest"] = hash_regular_file(logs[stream]) if logs[stream] else None
         value["payload"] = {"intent_ref": intent["record_id"], "outcome": status if status in {"completed", "failed", "cancelled", "timed_out"} else "unknown",
             "dispatch_state": dispatch, "usage_scope": "invocation_total", "usage_status": usage_status,
             **counters, "usage_source_ref": result.get("logs", {}).get("stdout"), "covered_event_ids": [],
