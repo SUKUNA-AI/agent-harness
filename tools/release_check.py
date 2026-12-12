@@ -3,7 +3,6 @@
 This is a bounded secret-pattern scan, not a guarantee against every secret.
 """
 from pathlib import Path
-import hashlib
 import json
 import os
 import re
@@ -64,29 +63,22 @@ def main():
         # Linked worktrees use a machine-local .git pointer file instead of a
         # directory. Git metadata is never part of the portable distribution.
         files.extend(base / name for name in names if name != ".git")
+    sys.path.insert(0, str(ROOT / "src"))
+    from agent_harness import __version__
+    from agent_harness.installation import VERSION
+    from build_release import native_bundles
+    from build_native import source_files
     native_binaries = set()
-    for manifest in (ROOT / "bin").glob("*/build-info.json"):
+    if any(path.is_dir() or path.is_symlink() for path in (ROOT / "bin").glob("*")):
         try:
-            from build_native import source_fingerprint
-            from agent_harness import __version__ as native_version
-            info = json.loads(manifest.read_text(encoding="utf-8"))
-            key = manifest.parent.name
-            if not re.fullmatch(r"(?:linux|windows|macos)-(?:x86_64|aarch64)", key):
-                raise ValueError("unsupported platform")
-            name = "harness-native.exe" if key.startswith("windows-") else "harness-native"
-            binary = manifest.parent / name
-            if binary.is_symlink() or not binary.is_file() or info.get("binary") != name:
-                raise ValueError("missing or linked executable")
-            if (info.get("schema_version") != 1 or info.get("protocol_version") != 1 or info.get("version") != native_version
-                    or info.get("platform") != key or info.get("source_digest") != source_fingerprint()[0]
-                    or info.get("binary_sha256") != hashlib.sha256(binary.read_bytes()).hexdigest()
-                    or info.get("binary_bytes") != binary.stat().st_size):
-                raise ValueError("native bundle identity/hash mismatch")
-            if not (manifest.parent / "licenses" / "index.json").is_file():
-                raise ValueError("native dependency notices missing")
-            native_binaries.add(binary)
+            sources = {path.relative_to(ROOT).as_posix(): (path.read_bytes(), 0o100644)
+                       for path in source_files()}
+            for notice in (ROOT / "native/third_party").glob("lua-src-*/LUA-LICENSE"):
+                sources[notice.relative_to(ROOT).as_posix()] = (notice.read_bytes(), 0o100644)
+            additions, _ = native_bundles(ROOT, sources, __version__)
+            native_binaries = {ROOT / name for name, (_, mode) in additions.items() if mode == 0o100755}
         except (OSError, ValueError, KeyError) as error:
-            errors.append(f"{manifest.relative_to(ROOT)}: {error}")
+            errors.append(f"native bundle: {error}")
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if path.is_symlink() or path.name in DENIED or rel.startswith(("private/", "runs/", "backups/", "adapters/projects/")):
@@ -122,13 +114,13 @@ def main():
     for path in skills:
         errors.extend(skill_errors(path))
     required = ["skills/harness-skill-creator/SKILL.md", "skills/harness-token-economy/SKILL.md", "skills/harness-integrations/SKILL.md", "integrations/README.md", "adapters/codex/SKILL.md", "policies/global.md"]
-    errors.extend(f"missing {name}" for name in required if not (ROOT / name).is_file())
-    sys.path.insert(0, str(ROOT / "src"))
-    from agent_harness import __version__
-    from agent_harness.installation import VERSION
     project_version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    if len({__version__, VERSION, project_version}) != 1:
-        errors.append("package/installer/project version mismatch")
+    if tuple(map(int, project_version.split(".")[:2])) >= (1, 8):
+        required.append("skills/harness-mode/SKILL.md")
+    errors.extend(f"missing {name}" for name in required if not (ROOT / name).is_file())
+    native_version = tomllib.loads((ROOT / "native/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+    if len({__version__, VERSION, project_version, native_version}) != 1:
+        errors.append("package/installer/project/native version mismatch")
     print(json.dumps({"status": "failed" if errors else "passed", "files_checked": len(files), "skills_checked": len(skills), "errors": errors}, ensure_ascii=False, indent=2))
     return int(bool(errors))
 

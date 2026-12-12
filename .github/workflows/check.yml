@@ -30,10 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-latest, python: '3.13'}
-          - {os: windows-latest, python: '3.11'}
-          - {os: windows-latest, python: '3.13'}
+        os: [windows-latest, ubuntu-latest]
+        python: ['3.11', '3.13']
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,6 +99,31 @@ jobs:
         env:
           AGENT_HARNESS_LSP_BACKEND: native
       - run: python tools/release_check.py
+      - name: Verify native platform archive, isolated install and rollback
+        shell: python {0}
+        run: |
+          import json, os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          from build_release import verify_archive
+          key = "windows-x86_64" if os.name == "nt" else "linux-x86_64"
+          work = Path(os.environ["RUNNER_TEMP"]) / "harness-distribution"
+          command = [sys.executable, "-B", "tools/build_release.py", "--require-platform", key]
+          candidate = json.loads(subprocess.check_output([*command, "--output-dir", work / "out"]))
+          repeat = json.loads(subprocess.check_output([*command, "--output-dir", work / "repeat", "--skip-smoke"]))
+          assert candidate["source_revision"] == os.environ["GITHUB_SHA"]
+          assert candidate["sha256"] == repeat["sha256"]
+          runtime = candidate["runtimes"][key]
+          assert runtime["sha256"] == repeat["runtimes"][key]["sha256"]
+          assert candidate["extracted_install_smoke"]["status"] == runtime["extracted_install_smoke"]["status"] == "passed"
+          dest = work / "extracted"
+          verified = verify_archive(runtime["archive"], extract_to=dest)
+          package = dest / verified["package_root"]
+          status = json.loads(subprocess.check_output([sys.executable, "-I", "-B", "tools/harness.py", "native", "status"],
+              cwd=package, env={**os.environ, "AGENT_HARNESS_BACKEND": "native"}))
+          assert status["selected"] == "native" and status["platform"] == key
+          assert Path(status["path"]).resolve().is_relative_to(package.resolve())
+          print(json.dumps(candidate, indent=2))
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-${{ runner.os }}-${{ matrix.python }}

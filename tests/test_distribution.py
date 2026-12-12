@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,19 +50,33 @@ class DistributionTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def bundle(self, *, version=VERSION):
+    def bundle(self, *, version=VERSION, key="windows-x86_64"):
         files = release.tracked_blobs(self.source)
         source_digest, sources = release.native_source_identity(files)
-        folder = self.source / "bin" / "windows-x86_64"
+        folder = self.source / "bin" / key
+        filename = "harness-native.exe" if key.startswith("windows-") else "harness-native"
         notices = folder / "licenses" / "fixture-1.0"
         notices.mkdir(parents=True)
         binary = b"fixture executable bytes; not a claimed runtime binary"
-        (folder / "harness-native.exe").write_bytes(binary)
+        (folder / filename).write_bytes(binary)
         (notices / "LICENSE").write_text("Fixture license text\n")
-        (folder / "licenses" / "index.json").write_text(json.dumps({"schema_version": 1,
-            "dependencies": [{"name": "fixture", "version": "1.0", "notices": ["fixture-1.0/LICENSE"]}]}))
+        dependencies = [{"name": "fixture", "version": "1.0", "notices": ["fixture-1.0/LICENSE"]}]
+        if "native/Cargo.lock" in files:
+            rust = folder / "licenses" / "rust-standard-library"
+            (rust / "licenses").mkdir(parents=True)
+            (rust / "licenses/LICENSE").write_text("Fixture notice")
+            (rust / "COPYRIGHT-library.html").write_text("Fixture copyright")
+            for name, (content, _) in files.items():
+                if name.startswith("native/third_party/lua-src-") and name.endswith("/LUA-LICENSE"):
+                    notice = name.removeprefix("native/third_party/")
+                    target = folder / "licenses" / notice
+                    target.parent.mkdir()
+                    target.write_bytes(content)
+                    dependencies.append({"name": "lua-src", "version": target.parent.name.removeprefix("lua-src-"),
+                                         "notices": [notice]})
+        (folder / "licenses" / "index.json").write_text(json.dumps({"schema_version": 1, "dependencies": dependencies}))
         info = {"schema_version": 1, "protocol_version": 1, "version": version,
-            "platform": "windows-x86_64", "binary": "harness-native.exe",
+            "platform": key, "binary": filename,
             "source_digest": source_digest, "source_files": sources,
             "binary_sha256": release.sha(binary), "binary_bytes": len(binary), "build_seconds": 1.2345}
         (folder / "build-info.json").write_text(json.dumps(info))
@@ -127,6 +144,100 @@ class DistributionTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseError, "Invalid native bundle"):
             release.build_release(self.source, self.base / "license")
 
+    def test_vendored_lua_requires_crate_and_interpreter_notices(self):
+        spec = importlib.util.spec_from_file_location("build_native_fixture", ROOT / "tools/build_native.py")
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        crate = self.base / "registry" / "lua-src"
+        crate.mkdir(parents=True)
+        (crate / "LICENSE").write_bytes(b"fixture crate")
+        metadata = {"resolve": {"nodes": [{"id": "test"}]}, "packages": [
+            {"id": "test", "source": "fixture", "name": "lua-src", "version": "551.1.1",
+             "manifest_path": str(crate / "Cargo.toml")}]}
+        notice = self.source / "native/third_party/lua-src-551.1.1/LUA-LICENSE"
+        with patch.object(builder, "ROOT", self.source):
+            with self.assertRaises(FileNotFoundError):
+                builder.third_party_licenses(metadata, self.base / "absent")
+            notice.parent.mkdir(parents=True)
+            notice.write_bytes(b"fixture interpreter")
+            builder.third_party_licenses(metadata, self.base / "notices")
+        index = json.loads((self.base / "notices/index.json").read_bytes())
+        self.assertEqual(index["dependencies"][0]["notices"],
+                         ["lua-src-551.1.1/LICENSE", "lua-src-551.1.1/LUA-LICENSE"])
+        lock = self.source / "native/Cargo.lock"
+        lock.write_text('[[package]]\nname="lua-src"\nversion="551.1.1"\n', encoding="utf-8", newline="\n")
+        command(self.source, "add", "native")
+        command(self.source, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+                "commit", "--quiet", "-m", "locked Lua fixture")
+        folder = self.bundle()
+        (folder / "licenses/lua-src-551.1.1/LUA-LICENSE").write_bytes(b"wrong interpreter")
+        with self.assertRaisesRegex(release.ReleaseError, "license mismatch"):
+            release.build_release(self.source, self.base / "wrong")
+        (folder / "licenses/index.json").write_text(json.dumps({"schema_version": 1, "dependencies": []}))
+        with self.assertRaisesRegex(release.ReleaseError, "lua-src dependency notice"):
+            release.build_release(self.source, self.base / "omitted")
+
+    def test_platform_archives_are_reproducible_compact_and_bound_to_one_platform(self):
+        windows, linux = "windows-x86_64", "linux-x86_64"
+        self.bundle(key=windows)
+        self.bundle(key=linux)
+        out = self.base / "dual"
+        result = release.build_release(self.source, out, required_platforms=[windows, linux])
+        repeat = release.build_release(self.source, self.base / "repeat")
+        self.assertEqual(set(result["runtimes"]), {windows, linux})
+        self.assertEqual((out / "SHA256SUMS").read_bytes(), (self.base / "repeat/SHA256SUMS").read_bytes())
+        self.assertEqual(len((out / "SHA256SUMS").read_text().splitlines()), 3)
+        with zipfile.ZipFile(result["archive"]) as archive:
+            self.assertTrue(any(name.endswith("/native/src/main.rs") for name in archive.namelist()))
+        for key, suffix in ((windows, ".zip"), (linux, ".tar.gz")):
+            artifact = result["runtimes"][key]
+            path = Path(artifact["archive"])
+            self.assertEqual(path.name, f"agent-harness-{VERSION}-{key}{suffix}")
+            self.assertEqual(artifact["sha256"], repeat["runtimes"][key]["sha256"])
+            self.assertEqual(release.sha(path.read_bytes()), artifact["sha256"])
+            self.assertEqual(Path(str(path) + ".sha256").read_bytes(), release.checksum_line(artifact))
+            dest = self.base / key
+            checked = release.verify_archive(path, extract_to=dest)
+            self.assertEqual(checked["kind"], "runtime")
+            self.assertEqual(checked["native_platforms"], [key])
+            package = dest / checked["package_root"]
+            self.assertFalse((package / "native").exists())
+            self.assertEqual([p.name for p in (package / "bin").iterdir()], [key])
+            self.assertTrue((package / "bin" / key / "licenses/fixture-1.0/LICENSE").is_file())
+            if key == windows:
+                with zipfile.ZipFile(path) as archive:
+                    self.assertTrue(all(i.compress_type == zipfile.ZIP_DEFLATED for i in archive.infolist()))
+            else:
+                with tarfile.open(path) as archive:
+                    binary = archive.getmember(checked["package_root"] + "/bin/linux-x86_64/harness-native")
+                    self.assertEqual(binary.mode, 0o755)
+                if os.name == "posix":
+                    self.assertTrue(os.access(dest / binary.name, os.X_OK))
+
+    def test_hostile_tar_and_binary_tampering_are_rejected_before_extraction(self):
+        key = "linux-x86_64"
+        self.bundle(key=key)
+        artifact = release.build_release(self.source, self.base / "linux")["runtimes"][key]
+        for case in ("link", "traversal", "duplicate", "tampered"):
+            path = self.base / (case + ".tar.gz")
+            with tarfile.open(artifact["archive"]) as before, tarfile.open(path, "w:gz") as after:
+                for item in before:
+                    value = before.extractfile(item).read()
+                    if case == "tampered" and item.name.endswith("/harness-native"):
+                        value = bytes(len(value))
+                    after.addfile(item, io.BytesIO(value))
+                if case != "tampered":
+                    extra = tarfile.TarInfo("../outside" if case == "traversal" else item.name)
+                    if case == "link":
+                        extra.type = tarfile.SYMTYPE
+                        extra.linkname = "../outside"
+                    after.addfile(extra)
+            dest = self.base / case
+            with self.assertRaises(release.ReleaseError):
+                release.verify_archive(path, extract_to=dest)
+            self.assertFalse(dest.exists())
+            self.assertFalse((self.base / "outside").exists())
+
     def test_hostile_archive_member_is_rejected_without_extracting(self):
         result = release.build_release(self.source, self.base / "valid", source_only=True)
         hostile = self.base / "hostile.zip"
@@ -159,6 +270,13 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(smoke["status"], "passed")
         self.assertEqual([row["command"] for row in smoke["commands"]],
                          ["doctor", "install", "install", "verify", "install", "rollback", "rollback"])
+        self.source = source
+        for key in release.RUNTIME_FORMATS:
+            self.bundle(key=key)
+        portable = release.build_release(source, self.base / "portable-output")
+        for key, artifact in portable["runtimes"].items():
+            with self.subTest(key=key):
+                self.assertEqual(release.smoke_archive(artifact["archive"])["status"], "passed")
 
 
 if __name__ == "__main__":
