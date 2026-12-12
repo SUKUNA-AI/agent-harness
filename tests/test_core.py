@@ -684,8 +684,21 @@ class CoreIntegrationTests(unittest.TestCase):
         self.contract["checks"][0].update({"argv": [sys.executable, "-I", "-B", "-c", "import sys;open(sys.argv[1],'w').write('executed')", str(marker)], "assertions": []})
         run = self.run_fixture()
         run.freeze()
-        with patch("agent_harness.runner.WindowsJob.__init__", side_effect=HarnessError("fixture denied containment")):
+        from agent_harness.runner import WindowsJob
+        original_init = WindowsJob.__init__
+        denied = []
+
+        def deny_check_job(job, process):
+            # Native snapshot probes also use WindowsJob. Deny containment of
+            # the check under test, not the preceding inventory subprocess.
+            if str(marker) in process.args:
+                denied.append(process.pid)
+                raise HarnessError("fixture denied containment")
+            return original_init(job, process)
+
+        with patch("agent_harness.runner.WindowsJob.__init__", new=deny_check_job):
             result = run_check(run, "unit")
+        self.assertEqual(len(denied), 1)
         self.assertEqual("failed", result["status"])
         self.assertFalse(marker.exists(), "User code executed before containment was established")
 

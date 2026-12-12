@@ -50,7 +50,7 @@ def closed_python_fixture(base):
 class KnowledgeScenarios(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve()
         self.repo = self.base / "repo"
         self.repo.mkdir()
         (self.repo / "auth.py").write_text("def validate_token(value):\n    return value == 'ok'\n", encoding="utf-8")
@@ -83,6 +83,17 @@ class KnowledgeScenarios(unittest.TestCase):
         return value
 
     def test_ledger_govern_reuses_empty_search_only_with_unchanged_complete_closure(self):
+        # App-bundled rg can be executable but live below an unpinnable
+        # WindowsApps ancestor. Give this positive closure fixture an ordinary
+        # private copy; the production verifier remains fail-closed.
+        candidate = shutil.which("rg")
+        if os.name == "nt" and candidate:
+            tools = self.base / "tools"
+            tools.mkdir()
+            shutil.copyfile(candidate, tools / "rg.exe")
+            environment = patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ.get("PATH", "")})
+            environment.start()
+            self.addCleanup(environment.stop)
         ledger = self.ledger()
         output = self.base / "empty.txt"
         output.write_text("", encoding="utf-8")
@@ -475,6 +486,15 @@ class ReuseSafetyRegressions(unittest.TestCase):
         rg = shutil.which("rg")
         if not rg:
             self.skipTest("rg unavailable")
+        if os.name == "nt":
+            tools = self.base / "tools"
+            tools.mkdir()
+            target = tools / "rg.exe"
+            shutil.copyfile(rg, target)
+            rg = str(target)
+            environment = patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ.get("PATH", "")})
+            environment.start()
+            self.addCleanup(environment.stop)
         argv = [rg, "--no-config", "--no-ignore-parent", "--no-ignore-global", "--no-ignore-vcs", "CLOSURE_SENTINEL", "."]
         result = subprocess.run(argv, cwd=self.repo, capture_output=True)
         self.assertEqual(result.returncode, 1)

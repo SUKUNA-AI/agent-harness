@@ -1,6 +1,7 @@
 """Real contained synthetic controller restart; no live model qualification."""
 from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
+import errno
 import json
 from pathlib import Path
 import sys
@@ -14,7 +15,7 @@ from agent_harness import strict_yaml
 from agent_harness.benchmark_bundles import LocalTaskBundleAdapter
 from agent_harness.benchmark_fault_controller import OwnedController, SolveFaultHook, file_ref
 from agent_harness.benchmark_runner import BenchmarkRunner, BudgetAuthorization, SOLVE_ARTIFACT
-from agent_harness.core import HarnessError, digest, identity_alive
+from agent_harness.core import HarnessError, _os_lock, digest, identity_alive
 
 
 CHILD = '''
@@ -349,6 +350,22 @@ class FaultControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(HarnessError, 'UNAVAILABLE'):
             hook.claim('inputs-verified')
         owner.close()
+        # A signaled Windows process can briefly retain kernel file-lock cleanup.
+        # Wait for that owned guard only; never retry advance/model dispatch.
+        self.assertFalse(identity_alive(owner.identity))
+        end = time.monotonic() + 2
+        while True:
+            try:
+                with _os_lock(self.runner.store.path("locks/supervisor.guard")):
+                    break
+            except HarnessError as error:
+                cause = error.__cause__
+                if (not str(error).startswith("Resource busy:")
+                        or not isinstance(cause, OSError)
+                        or cause.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
+                        or time.monotonic() >= end):
+                    raise
+                time.sleep(.005)
         report = self.runner.advance()
         self.assertEqual(report['reason_code'], 'BENCH_UNKNOWN_SOLVE_OUTCOME', report)
         self.assertFalse(self.boundary.fake.with_suffix('.calls').exists())

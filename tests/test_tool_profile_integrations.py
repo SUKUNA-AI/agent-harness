@@ -105,7 +105,8 @@ class ToolProfileIntegrationTests(unittest.TestCase):
 
     def test_serena_launch_is_lazy_worktree_bound_and_repeatable(self):
         from agent_harness import local_tool_integrations as local
-        def launcher(root, cache, executable="serena"):
+        def launcher(root, cache, executable="serena", python_lsp=None):
+            self.assertIsNone(python_lsp)
             return [sys.executable, "-I", str(Path(local.__file__).resolve()), "serena-stdio", "--executable", "/fixture/serena",
                 "--project", str(root), "--cache-root", str(cache)]
         with patch.object(local, "serena_stdio_argv", side_effect=launcher) as selected:

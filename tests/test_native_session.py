@@ -50,7 +50,7 @@ class NativeSessionTests(unittest.TestCase):
         self.assertEqual(required["ledger"], "inform")
         self.assertTrue(required["no_model_calls"])
         self.assertEqual(required["acceptance"], "not_performed")
-        self.assertIsInstance(json.loads(Path(required["raw_pointer"]).read_text())["memory"], dict)
+        self.assertIsInstance(json.loads(session.packet_path(packet, "raw_pointer").read_text(encoding="utf-8"))["memory"], dict)
         result = subprocess.run([sys.executable, str(ROOT / "tools/session.py"), "--state", str(self.state),
             "checkpoint", "--session", required["session"], "--note", "Verified fixture", "--next", "Review"],
             capture_output=True, text=True, timeout=20)
@@ -166,10 +166,14 @@ class NativeSessionTests(unittest.TestCase):
             session.session_packet(self.state, **arguments)
 
     def test_deep_unicode_context_metadata_and_checkpoint_replay_are_bounded(self):
-        for index in range(24):
+        # Exercise long Unicode paths within the explicit 32-ancestor policy;
+        # the runner's own TEMP prefix can already consume several levels.
+        levels = min(24, max(1, 30 - len(self.root.parents)))
+        for index in range(levels):
             self.root = self.root / ("路径😀" * 4 + str(index).zfill(2))
             self.root.mkdir()
         current = session.current_provenance(self.root)
+        self.assertTrue(current["context_complete"])
         self.assertLess(len(canonical(current)), 16384)
         self.assertTrue(all(path.isascii() and len(path) <= 128 for path in current["context_paths"]))
         self.assertEqual(current["context_path_encoding"], "ancestor_relative_v1")

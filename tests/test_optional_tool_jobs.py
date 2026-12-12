@@ -104,7 +104,7 @@ class OptionalToolJobTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "COMPLETED", receipt)
         self.assertEqual(receipt["requested_conversion_mode"], "remote")
         self.assertEqual(receipt["actual_conversion_mode"], "remote")
-        self.assertEqual((Path(receipt["output_root"]) / "converted.md").read_text(), "МАЛЕНЬКИЙ ДОКУМЕНТ\n")
+        self.assertEqual((Path(receipt["output_root"]) / "converted.md").read_text(encoding="utf-8"), "МАЛЕНЬКИЙ ДОКУМЕНТ\n")
         self.assertEqual(receipt["input"]["sha256"], hashlib.sha256(self.document.read_bytes()).hexdigest())
         self.assertTrue(receipt["execution"]["process_tree_stopped"])
         self.assertFalse(identity_alive(receipt["execution"]["process_identity"]))

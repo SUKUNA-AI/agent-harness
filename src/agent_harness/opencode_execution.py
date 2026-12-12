@@ -27,7 +27,7 @@ from .file_io import read_regular_file
 from .runner import _contained_capture
 from .task_packets import NotDispatched
 
-OBSERVED_VERSIONS = frozenset({"2.2.5"})
+OBSERVED_VERSIONS = frozenset({"2.2.5", "2.2.7"})
 JSON_TYPES = frozenset({"step_start", "text", "reasoning", "tool_use", "step_finish", "error"})
 FORBIDDEN_LEAF_TOOLS = frozenset({"subagent", "task", "spawn_agent", "spawn_subagent", "execute"})
 
@@ -221,6 +221,55 @@ class OpenCodeAdapter(CodexAdapter):
         self.tool_root = None
         self._native_qualification = None
         self.read_context = ()
+        self.transport_guard = None
+
+    def with_transport_policy(self, config, *, guard_module, config_path=None):
+        """Bind a host-owned provider policy and audited HTTP observer.
+
+        Tool profiles cannot select this module or widen their permissions.
+        Qualification includes its exact source and the invocation environment;
+        the observer is composed inside the sole core plugin at execution only.
+        """
+        if self.tool_config is None:
+            raise HarnessError("Transport policy requires a bound tool profile first")
+        allowed = {"model", "providers", "compaction", "warming", "snapshots", "formatter", "websearch"}
+        if not isinstance(config, dict) or set(config) - allowed:
+            raise HarnessError("Transport policy may contain only provider/model execution fields")
+        from .opencode_qualification import transport_guard_manifest
+        module = transport_guard_manifest(guard_module)
+        if module is None:
+            raise HarnessError("Trusted transport guard is required")
+        raw = json.dumps({**self.tool_config, **config}, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if len(raw.encode()) > 1024 * 1024:
+            raise HarnessError("OpenCode transport config byte budget exceeded")
+        # Credentials belong only in the private invocation environment. Native
+        # SDK sentinel values and explicit environment references are allowed.
+        def credentials(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key.casefold() in {"apikey", "api_key", "token", "password", "authorization"}:
+                        if not isinstance(item, str) or not (item.startswith("{env:") and item.endswith("}")
+                                or item.endswith("_REQUIRED_INVALID")):
+                            raise HarnessError("Literal provider credentials are forbidden")
+                    credentials(item)
+            elif isinstance(value, list):
+                for item in value:
+                    credentials(item)
+        credentials(config)
+        if config_path is not None:
+            actual = json.loads(read_regular_file(config_path, max_bytes=1024 * 1024), object_pairs_hook=_duplicate_free)
+            if actual != json.loads(raw):
+                raise HarnessError("Transport config artifact differs from its policy")
+        clone = copy.copy(self)
+        clone.tool_config = json.loads(raw)
+        clone.tool_config_digest = digest(clone.tool_config)
+        clone.tool_config_path = str(Path(config_path).resolve()) if config_path else None
+        clone.transport_guard = module
+        clone._native_qualification = None
+        environment = dict(self.environment if self.environment is not None else os.environ)
+        environment["OPENCODE_CONFIG_CONTENT"] = raw
+        clone.environment = _environment(environment)
+        return clone
 
     def with_read_context(self, paths):
         """Declare immutable ordinary files; only a read-only qualifier grants access."""

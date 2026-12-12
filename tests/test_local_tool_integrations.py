@@ -1,6 +1,7 @@
 """Optional tool launch/provenance unit checks and separately opt-in real tools."""
 from concurrent.futures import ThreadPoolExecutor
 import ast
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -30,6 +32,24 @@ class LocalToolIntegrationTests(unittest.TestCase):
         (self.source / "symbol.py").write_text("def shared_symbol(): return 'left'\n")
 
     def executable(self, text):
+        if os.name == "nt":
+            # Windows cannot execute a POSIX shebang. Reuse the installed Python
+            # console-script launcher stub, with an isolated synthetic ZIP body.
+            launcher = next((p for p in (Path(sys.executable).parent / "Scripts/pip.exe",
+                Path(sys.executable).parent / "pip.exe") if p.is_file()), None)
+            self.assertIsNotNone(launcher, "Windows Python console launcher required by fixture")
+            raw = launcher.read_bytes()
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                first = min(item.header_offset for item in archive.infolist())
+            boundary = raw.rfind(b"#!", 0, first)
+            self.assertTrue(raw.startswith(b"MZ") and boundary > 0)
+            body = io.BytesIO()
+            with zipfile.ZipFile(body, "w") as archive:
+                archive.writestr("__main__.py", text)
+            path = self.root / "fake_tool.exe"
+            path.write_bytes(raw[:boundary] + b'#!"' + os.fsencode(sys.executable)
+                + b'"\n' + body.getvalue())
+            return str(path)
         path = self.root / "fake_tool.py"
         path.write_text("#!" + sys.executable + "\n" + text)
         path.chmod(0o700)
@@ -71,7 +91,7 @@ class LocalToolIntegrationTests(unittest.TestCase):
         self.assertFalse({"NODE_OPTIONS", "HTTP_PROXY", "CONTEXT7_API_KEY"} & set(invocation["environment"]))
         self.assertNotEqual(invocation["environment"]["HOME"], os.environ.get("HOME"))
         self.assertIn("--implementation-digest", context7_stdio_argv(self.source, self.root / "context7", executable=exe))
-        Path(exe).write_text(Path(exe).read_text()+"# changed implementation\n")
+        Path(exe).write_bytes(Path(exe).read_bytes()+b"# changed implementation\n")
         with self.assertRaisesRegex(HarnessError, "IMPLEMENTATION_DRIFT"):
             prepare_context7(self.source, self.root / "context7", executable=exe, expected_implementation=invocation["implementation_digest"])
 

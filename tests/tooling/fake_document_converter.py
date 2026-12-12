@@ -25,6 +25,6 @@ if mode == "child":
     (target.parent / "child.pid").write_text(str(child.pid))
 if mode == "local":
     # Extra observable fixture evidence, independent of harness's guard.
-    target.write_text("namespace=" + os.readlink("/proc/self/ns/net") + "\n" + source.read_text().upper())
+    target.write_text("namespace=" + os.readlink("/proc/self/ns/net") + "\n" + source.read_text(encoding="utf-8").upper(), encoding="utf-8")
 else:
-    target.write_text(source.read_text().upper(), encoding="utf-8")
+    target.write_text(source.read_text(encoding="utf-8").upper(), encoding="utf-8")
