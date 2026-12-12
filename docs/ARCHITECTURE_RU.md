@@ -1,16 +1,27 @@
-# Архитектура Native Agent Harness 1.7.0
+# Архитектура Native Agent Harness 1.8.0
 
 [Индекс](INDEX.md) · [README](../README.md) · [CLI](CLI_REFERENCE_RU.md)
 
 Harness сочетает штатное исполнение Codex с локальными инструментами для
 поиска, проверок и восстановления состояния. Разделение позволяет адресно
 читать код и проверять связь результата с входами; ускорение требует измерения.
-Файловое состояние находится в явно выбранном private store; общая служба
-и БД отсутствуют.
+Файлы остаются источником сведений о выполнении. SQLite ускоряет поиск событий и связей исходного кода. Удаление индекса требует повторного построения. Для приёмки всегда проверяются исходные файлы.
 
-Документ описывает исходники после 1.7.0. Опубликованный
-[ZIP 1.7.0](RELEASE_NOTES_1.7.0.md) закреплён своим тегом и manifest;
-подготовленные изменения перечислены в [следующей поставке](RELEASE_NOTES_NEXT.md).
+```mermaid
+flowchart LR
+  A["task или work start"] --> P["Профиль проекта и проверка model/list"]
+  P --> Q["Очередь готовых задач"]
+  Q --> E["Изолированное выполнение"]
+  E --> V["Снимок, границы правок и обязательные проверки"]
+  V --> R["Отдельная сессия ревьюера"]
+  R -->|исправление в пределах бюджета| E
+  R -->|одобрение| G["Проверка свежести и приёмка"]
+  V --> J["Журнал и файлы результатов"]
+  R --> J
+  J --> I["Чтение next, inspect, review, replay"]
+```
+
+Модуль `recipes` собирает существующие контракты и планы. Модуль `model_profiles` выбирает клиент и усилие для роли. Контроллер хранит попытки и сроки отдельно от настроек модели. Событие завершения исполнителя освобождает ресурсы для следующего готового узла. Интеграция изменений последовательная. При ошибке подтверждение исхода записи имеет приоритет перед повтором.
 
 ## 1. Кто исполняет работу
 
@@ -46,7 +57,7 @@ flowchart TD
     CLI["Локальные CLI и source tools<br/>Graphify graphifyy 0.9.111: frozen index<br/>Commit + dirty bytes + config/tool digests<br/>ast-grep 0.51.3: before/rewrite/diff/after/tests<br/>RepoMap · LSP · source packets"]
     Managed["Isolated managed workers<br/>Один writer на worktree<br/>Client/profile/source/index binding<br/>Собственные MCP connections/cache<br/>Checks запускает supervisor"]
     Candidate["Общий candidate и source-bound acceptance<br/>Integration → freeze → independent checks / requirement coverage<br/>Fresh independent review → final gate; MCP success не означает ACCEPTED"]
-    Limits["Границы квалификации<br/>Strict Codex transport EXPERIMENTAL: 0.167.0 + scripted provider; paid workload UNQUALIFIED.<br/>OpenCode: подтверждён конкретный Hydrogen + Serena + Context7 smoke; новый run требует fresh proof.<br/>Docling исключён и не установлен. Схема не подтверждает приёмку новой задачи или публикацию релиза."]
+    Limits["Границы квалификации<br/>Strict Codex transport EXPERIMENTAL: 0.167.0 / 0.177.1 + scripted provider; paid workload UNQUALIFIED.<br/>OpenCode: подтверждён конкретный Hydrogen + Serena + Context7 smoke; новый run требует fresh proof.<br/>Docling исключён и не установлен. Схема не подтверждает приёмку новой задачи или публикацию релиза."]
     User -->|"native"| Codex
     User -->|"managed"| Work
     Work --> Codex

@@ -1,4 +1,4 @@
-# Execution Supervisor — 1.7.0
+# Execution Supervisor — 1.8.0
 
 [Индекс](INDEX.md) · [CLI](CLI_REFERENCE_RU.md) · [Форматы состояния](STATE_FORMATS_AND_MIGRATION_RU.md)
 
@@ -224,8 +224,9 @@ python tools/harness.py work resume --run-dir /absolute/private/run --repair-jou
 `--repair-journal` предназначен только для доказанно оборванного последнего
 append: архив сохраняется, complete corrupt record не отбрасывается молча.
 
-`SupervisorStore` сохраняет в RAM только проверенный head: sequence, hash и число
-checkpoints. Append/commit повторно используют его под writer lock после
+`SupervisorStore` сохраняет проверенную позицию журнала и ограниченный кеш разбора.
+При объёме выше 4 МиБ или 250 000 узлов применяется полный разбор.
+Проверенные хеши проекций YAML ограничены 4096 элементами. Append/commit повторно используют его под writer lock после
 проверки dev/inode, mode, nlink, size, mtime и ctime. При каждом reuse полный
 bounded journal перечитывается и его SHA-256 сверяется с сохранённым hash state.
 Metadata hit недостаточен: cache экономит parsing/schema/hash-chain replay,

@@ -1,26 +1,16 @@
 # Native Agent Harness
 
-Локальный комплект для Codex: общие инструкции, память, работа с большими
-репозиториями, делегация и проверяемое продолжение задач. Модели запускает
-установленный Codex; он остаётся основным backend. Harness хранит состояние и связывает проверки с конкретными
-исходниками. Дополнительный LLM API, ключ, сервер, daemon и база данных не нужны.
+Локальный комплект для Codex помогает подобрать контекст и проверки, выполнить задачу, получить независимое ревью и продолжить прерванную работу. Для запуска используется авторизованный клиент Codex. Дополнительный сервер или ключ API не требуется.
 
-[Скачать полный ZIP 1.7.0](https://github.com/SUKUNA-AI/agent-harness/releases/download/v1.7.0/agent-harness-1.7.0.zip) ·
-[Выпуск 1.7.0](docs/RELEASE_NOTES_1.7.0.md) ·
-[Изменения после 1.7.0](docs/RELEASE_NOTES_NEXT.md) ·
-[Подробная установка](SETUP_RU.md) · [Документация](docs/INDEX.md)
+**Версия исходников 1.8.0.** [Установка](SETUP_RU.md) · [Режимы и примеры](docs/CLI_REFERENCE_RU.md) · [Документация](docs/INDEX.md) · [История 1.7.0](docs/RELEASE_NOTES_1.7.0.md)
 
-**Публичный релиз — 1.7.0; эта ветка содержит изменения после него.**
-Опубликованный ZIP закреплён своим manifest и не меняется. Исправление
-OpenCode terminal SSE EOF/cancel audit есть в текущих исходниках, но отсутствует
-в ZIP 1.7.0. Следующий релиз готовится; нового тега или ZIP пока нет.
-Для установки опубликованного пакета используйте его release notes; границы
-нового кода и проверок — в [Unreleased notes](docs/RELEASE_NOTES_NEXT.md).
+```sh
+python tools/harness.py mode explain --probe
+python tools/harness.py recipe list
+python tools/harness.py recipe fix "Исправить пустой диапазон" --write src/spans.py --check '["python","-m","pytest","-q","tests/test_spans.py"]'
+```
 
-В 1.7.0 добавлены типизированные Tool Profiles, изолированные MCP-подключения,
-source-bound Graphify index и optional OpenCode V2 managed leaf backend.
-Codex остаётся основным исполнителем; до **12 managed-сессий** и **3 reviewer**
-учитываются общим supervisor независимо от backend.
+Последняя команда выводит предварительный план. Замените `recipe` на `task` для управляемого запуска из чистого корня Git. Файлы останутся в отдельной рабочей копии. Команда `mode economy` сохраняет выбор Sol для следующих запусков этого проекта. Текущий чат продолжает работать с ранее выбранной моделью.
 
 ## Что входит
 
@@ -34,7 +24,7 @@ Codex остаётся основным исполнителем; до **12 mana
 | Быстрые инструменты | Rust snapshot/RepoMap; LSP symbols, definitions, references и rename plan |
 | Проверяемая поставка | Portable ZIP, manifest, SHA-256, native bundles и отчёт проверок |
 
-Короткую задачу агент выполняет напрямую. Сохраняемый run нужен для длительной
+Короткую задачу агент выполняет напрямую. Любую правку кода проверяют сам исполнитель и отдельный ревьюер. Сохраняемый run нужен для длительной
 работы, повторяемой приёмки или восстановления. Один writer работает в одном
 checkout; независимые изменения Git выполняются в отдельных worktrees.
 
@@ -106,10 +96,7 @@ Git clone и автоматический GitHub «Source code ZIP» содер�
 готовых бинарников. Для сборки helper из Git нужны Rust **1.90.0**, Cargo и
 C toolchain; при использовании готового bundle они не нужны.
 
-Скачайте ZIP и `SHA256SUMS` из [выпуска](https://github.com/SUKUNA-AI/agent-harness/releases/tag/v1.7.0).
-Сравните SHA-256 архива с `SHA256SUMS`: Linux —
-`sha256sum agent-harness-1.7.0.zip`, PowerShell —
-`Get-FileHash .\agent-harness-1.7.0.zip -Algorithm SHA256`.
+Для 1.8.0 используйте полный архив или сборку для вашей платформы. Сравните контрольную сумму с `SHA256SUMS` командой `sha256sum agent-harness-1.8.0.zip` в Linux или `Get-FileHash .\agent-harness-1.8.0.zip -Algorithm SHA256` в PowerShell.
 Распакуйте пакет **в постоянный каталог**: профиль будет ссылаться на его файлы.
 Состав, source revision и проверки указаны в `release-manifest.json` и
 `VERIFICATION.json`. Не подменяйте бинарник bundle файлом от другой версии.
@@ -129,7 +116,7 @@ C toolchain; при использовании готового bundle они н
 Выполняйте команды из распакованного package root. Замените путь в `cd`:
 
 ```bash
-cd "$HOME/tools/agent-harness-1.7.0"
+cd "$HOME/tools/agent-harness-1.8.0"
 HARNESS_HOME="${CODEX_HOME:-$HOME/.codex}"
 HARNESS_SKILLS="$HOME/.agents/skills"
 HARNESS_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
@@ -152,7 +139,7 @@ python3 tools/harness.py install --codex-home "$HARNESS_HOME" --skills-home "$HA
 Python executable. Команды выполняются из постоянного package root:
 
 ```powershell
-Set-Location (Join-Path $HOME "Tools\agent-harness-1.7.0")
+Set-Location (Join-Path $HOME "Tools\agent-harness-1.8.0")
 $HarnessHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }
 $HarnessSkills = Join-Path $HOME ".agents\skills"
 $HarnessState = Join-Path $HOME ".local\state\agent-harness"

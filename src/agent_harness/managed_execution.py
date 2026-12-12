@@ -543,6 +543,8 @@ def _admit_plan(supervisor, accounting, capabilities, recovering):
     proposed = None
     explicit = getattr(supervisor, "plan_input", None)
     try:
+        from .work_contract import require_checkout_root
+        require_checkout_root(state["source_cwd"])
         if state["plan_path"]:
             proposed = supervisor.store.read(state["plan_path"], "agent-plan.tooling.v1.schema.json")
         elif explicit:

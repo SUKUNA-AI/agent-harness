@@ -68,6 +68,30 @@ assert 'agents.enabled=false' in args
         return ["--contract", str(task), "--cwd", str(self.source), "--codex", str(self.fake),
                 "--state-dir", str(self.root / "state")]
 
+    def test_managed_recipe_routes_worker_and_reviews_final_candidate(self):
+        from contextlib import redirect_stdout, redirect_stderr
+        import io
+        from agent_harness.cli import main
+        from agent_harness.work_cli import _adapter
+        from agent_harness.supervisor import Supervisor
+        for args in (["init", "--template="], ["add", "calc.py"],
+                     ["-c", "user.name=Fixture", "-c", "user.email=t@example.invalid", "commit", "-m", "base"]):
+            subprocess.run(["git", *args], cwd=self.source, env=self.environment, check=True, capture_output=True)
+        args = ["task", "fix", "Repair the value", "--root", str(self.source), "--write", "calc.py",
+                "--state-dir", str(self.root / "state"), "--run-dir", str(self.run_dir),
+                "--check", json.dumps([sys.executable, "-B", "-c", "from calc import VALUE; assert VALUE == 42"])]
+        out = io.StringIO()
+        with patch.dict(os.environ, {"CODEX_HOME": self.environment["CODEX_HOME"]}), redirect_stderr(out), redirect_stdout(out), \
+                patch("agent_harness.work_cli._adapter", return_value=_adapter(self.fake)):
+            self.assertEqual(main(args), 0, out.getvalue())
+        sup = Supervisor(self.run_dir, state_dir=self.root / "state")
+        sup.load()
+        self.assertEqual(sup.state["status"], "ACCEPTED")
+        self.assertEqual((self.source / "calc.py").read_text(), "VALUE = 0\n")
+        rows = [json.loads(p.read_bytes()) for p in sorted((self.run_dir / "model-usage").glob("*.json"))]
+        self.assertEqual([(r["role"], r["requested"]) for r in rows], [
+            ("owner", "gpt-6.2-sol"), ("coordinator", "gpt-6.3-astra"), ("reviewer", "gpt-6.3-astra")])
+
     def test_cli_repair_status_watch_report_and_accepted_resume(self):
         args = self.start_args("repair")
         watchdog = load(self.root / "task.yaml")["budgets"]["max_wall_seconds"]

@@ -117,9 +117,6 @@ class Supervisor:
         cwd = canonical_directory(cwd)
         if not cwd.is_dir() or cwd.is_symlink():
             raise HarnessError("Work cwd must be an existing ordinary directory")
-        if model_profile and contract["mode"] == "managed":
-            from .work_contract import require_checkout_root
-            require_checkout_root(cwd)
         path = canonical_directory(run_dir)
         if path == cwd or cwd in path.parents:
             raise HarnessError("Private run must be outside the source workspace")
