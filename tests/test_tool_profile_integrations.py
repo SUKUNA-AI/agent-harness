@@ -113,7 +113,9 @@ class ToolProfileIntegrationTests(unittest.TestCase):
             profile = execution_profile("coding", self.source, cache_root=self.private)
             first = resolved_servers(profile, self.source, cache_root=self.private)[0]
             self.assertEqual(first["command"], profile["servers"][0]["command"])
-            self.assertIn(str(self.source), first["command"])
+            project = first["command"].index("--project") + 1
+            self.assertEqual(first["command"][project], str(self.source.resolve(strict=True)))
+            self.assertEqual(first["cwd"], first["command"][project])
             self.assertNotIn("help_argv", first)
             self.assertTrue(selected.called)
         malformed = builtin_profiles()["coding"]

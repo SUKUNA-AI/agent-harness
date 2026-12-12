@@ -61,10 +61,12 @@ class LocalToolIntegrationTests(unittest.TestCase):
         second = prepare_serena(self.source, self.root / "cache-b", executable=exe)
         self.assertNotEqual(first["project_state"], second["project_state"])
         self.assertNotEqual(first["environment"]["SERENA_HOME"], second["environment"]["SERENA_HOME"])
-        self.assertIn(str(self.source), first["argv"])
+        expected = str(self.source.resolve(strict=True))
+        self.assertEqual(first["argv"][first["argv"].index("--project") + 1], expected)
+        self.assertEqual(first["cwd"], expected)
         self.assertFalse((self.source / ".serena").exists())
         config = Path(first["environment"]["SERENA_HOME"]) / "serena_config.yml"
-        value = json.loads(config.read_text());value["projects"] = [str(self.source)];value["legitimate_native_default"] = False
+        value = json.loads(config.read_text());value["projects"] = [expected];value["legitimate_native_default"] = False
         config.write_text(json.dumps(value))
         self.assertEqual(prepare_serena(self.source, self.root / "cache-a", executable=exe)["argv"], first["argv"])
         value["agent_interface"] = "REPL";config.write_text(json.dumps(value))
@@ -87,7 +89,7 @@ class LocalToolIntegrationTests(unittest.TestCase):
             invocation = prepare_context7(self.source, self.root / "context7", executable=exe)
         self.assertEqual(invocation["mode"], "public-anonymous")
         self.assertEqual(invocation["argv"][-2:], ["--transport", "stdio"])
-        self.assertEqual(invocation["cwd"], str(self.source))
+        self.assertEqual(invocation["cwd"], str(self.source.resolve(strict=True)))
         self.assertFalse({"NODE_OPTIONS", "HTTP_PROXY", "CONTEXT7_API_KEY"} & set(invocation["environment"]))
         self.assertNotEqual(invocation["environment"]["HOME"], os.environ.get("HOME"))
         self.assertIn("--implementation-digest", context7_stdio_argv(self.source, self.root / "context7", executable=exe))
