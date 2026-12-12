@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import importlib
 import marshal
+import os
+from itertools import groupby
 from pathlib import Path
 import sys
 import types
@@ -38,8 +40,26 @@ IDENTITY_PROPERTIES = {
 IDENTITY_REQUIRED = tuple(IDENTITY_PROPERTIES)
 
 
-def _package_manifest(package_dir=None):
-    root = Path(package_dir).absolute() if package_dir is not None else Path(__file__).parent
+def _package_hashes(paths):
+    from . import native
+    from .file_io import hash_regular_siblings
+
+    limit = 2 * 1024 * 1024
+    mode = native._mode()
+    if mode == "native" or (mode == "auto" and os.name != "nt"):
+        return native.hash_files(paths, max_bytes=limit)
+    # On Windows, pinning a full ancestor chain per small file dominates
+    # package identity. Select this operation before dispatch, never retry a
+    # rejected native request. Keep validating installed/override metadata.
+    if mode == "auto":
+        native.find_binary()
+    rows = []
+    for _, siblings in groupby(paths, key=lambda p: str(p.parent)):
+        rows.extend(hash_regular_siblings(list(siblings), max_bytes=limit))
+    return rows
+
+
+def _package_paths(root):
     names = set(root.rglob("*.py"))
     vendor = root / "_vendor"
     if vendor.is_dir():
@@ -51,17 +71,23 @@ def _package_manifest(package_dir=None):
     names.update(schema_paths)
     if not names or len(names) > 512:
         raise HarnessError("HARNESS_BUILD_INVENTORY_BOUND")
+    return sorted((p for p in names if "__pycache__" not in p.parts), key=lambda p: (str(p.parent), p.name))
+
+
+def _package_manifest(package_dir=None):
+    root = Path(package_dir).absolute() if package_dir is not None else Path(__file__).parent
+    paths = _package_paths(root)
     result, total = {}, 0
-    from .native import hash_files
-    paths = [p for p in sorted(names) if "__pycache__" not in p.parts]
-    if sum(p.stat().st_size for p in paths) > 16 * 1024 * 1024:
+    if sum(p.lstat().st_size for p in paths) > 16 * 1024 * 1024:
         raise HarnessError("HARNESS_BUILD_BYTE_BOUND")
-    for path, row in zip(paths, hash_files(paths, max_bytes=2 * 1024 * 1024), strict=True):
+    for path, row in zip(paths, _package_hashes(paths), strict=True):
         total += row["bytes"]
         if total > 16 * 1024 * 1024:
             raise HarnessError("HARNESS_BUILD_BYTE_BOUND")
         name = path.relative_to(root).as_posix() if path.is_relative_to(root) else "schemas/" + path.name
         result[name] = row["sha256"]
+    if paths != _package_paths(root):
+        raise HarnessError("HARNESS_BUILD_INVENTORY_CHANGED")
     return result
 
 
