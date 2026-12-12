@@ -14,7 +14,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agent_harness.core import HarnessError, digest
 from agent_harness.failure_policy import classify, repair_decision
-from agent_harness.managed_execution import (_check_backends, _run_ready, _restore_unused_attempt, _worker,
+from agent_harness.managed_execution import (_bind_dependencies, _check_backends, _run_ready,
+                                              _restore_unused_attempt, _worker,
                                               _suppression_path, _pending_integration)
 from agent_harness.managed_review import _review_plan, _self_review, _validate_subject, InvalidRawVerdict
 from agent_harness.agent_lifecycle import GlobalSlots, SlotCapacityUnavailable, completion_inputs
@@ -68,6 +69,17 @@ class ReadyQueueTests(unittest.TestCase):
                             dict(completions={}, intents={}), lambda: self.fail("admitted"))
                 self.assertEqual((agent["status"], agent["attempts_used"]), ("prepared", 0))
             self.assertEqual(lease.call_count, 2)
+
+    def test_new_mission_binds_new_inputs_without_resetting_cumulative_attempts(self):
+        agent = dict(id="right", plan_digest="new", attempts_used=1, dependency_vector=["integration"],
+                     invocation_ids=[])
+        intents = [dict(node_id="right", plan_digest="old", invocation_id="old-1")]
+        _bind_dependencies(agent, intents, ["fresh-acceptance"])
+        self.assertEqual(agent["attempts_used"], 1)
+        self.assertEqual(agent["dependency_vector"], ["fresh-acceptance"])
+        intents.append(dict(node_id="right", plan_digest="new", invocation_id="new-2"))
+        with self.assertRaisesRegex(HarnessError, "Cannot rebind"):
+            _bind_dependencies(agent, intents, ["another-acceptance"])
 
     def test_only_a_proven_unused_worker_attempt_can_be_restored(self):
         agent = dict(id="left", status="spawned", attempts_used=1, attempt_id="left-1",

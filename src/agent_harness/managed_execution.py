@@ -337,6 +337,15 @@ def _require_plan_quality(supervisor, plan):
             raise NotDispatched("PLAN_QUALITY: " + "; ".join(errors))
 
 
+def _bind_dependencies(agent, intents, vector):
+    """Attempts are cumulative across missions, invocation inputs are plan-local."""
+    dispatched = any(row["node_id"] == agent["id"] and row["plan_digest"] == agent["plan_digest"]
+                     for row in intents)
+    if (dispatched or agent.get("invocation_ids")) and vector != agent["dependency_vector"]:
+        raise NotDispatched("Cannot rebind a resumed worker to changed predecessor evidence")
+    agent["dependency_vector"] = vector
+
+
 def _restore_unused_attempt(agent, accounting, plan_digest):
     """Repair only a legacy pre-slot reservation with no durable dispatch."""
     if agent["status"] != "spawned" or agent.get("process_identity") is not None:
@@ -344,13 +353,13 @@ def _restore_unused_attempt(agent, accounting, plan_digest):
     name = agent["id"]
     intents = [r for r in accounting["intents"].values() if r["node_id"] == name]
     used = len(intents)
+    local = [r for r in intents if r["plan_digest"] == plan_digest]
     if (agent["attempts_used"] != used + 1 or agent["attempt_id"] != f"{name}-{used + 1}"
-            or any(r["plan_digest"] != plan_digest for r in intents)
-            or agent.get("invocation_ids") != [r["invocation_id"] for r in intents]):
+            or agent.get("invocation_ids") != [r["invocation_id"] for r in local]):
         return False
     status = "prepared"
-    if intents:
-        previous = accounting["completions"].get(intents[-1]["invocation_id"])
+    if local:
+        previous = accounting["completions"].get(local[-1]["invocation_id"])
         if (previous is None or previous["attempt_id"] != f"{name}-{used}"
                 or agent.get("completion_ref") != previous["record_id"]):
             return False
@@ -799,9 +808,7 @@ def execute_managed(supervisor, *, recovering=False):
             if verified_flow.enabled(supervisor) and not agent.get("repair_base_tree") and needs_invocation(name):
                 frontier = verified_flow.refresh_frontier(supervisor, plan, agents, names=scheduler.nodes[name]["depends_on"], verify_only=True)
                 vector = [frontier[d]["record_id"] for d in scheduler.nodes[name]["depends_on"]]
-                if agent["attempts_used"] and vector != agent["dependency_vector"]:
-                    raise NotDispatched("Cannot rebind a resumed worker to changed predecessor evidence")
-                agent["dependency_vector"] = vector
+                _bind_dependencies(agent, accounting["intents"].values(), vector)
                 supervisor.store.write(supervisor.agent_path(name), agent, "agent-state.v3.schema.json")
             if name not in state["agents"]:
                 state["agents"].append(name)
