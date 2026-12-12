@@ -122,7 +122,7 @@ py -3 tools/harness.py install --codex-home "$HarnessHome" --skills-home "$Harne
 | Активный глобальный `AGENTS.override.md` или `AGENTS.md` | Добавить/обновить только managed block между harness markers |
 | `config.toml` | Адресно управлять agent keys и отсутствующим compaction threshold |
 | `agents/delivery_owner.toml`, `delivery_helper.toml`, `delivery_reviewer.toml` | Установить bundled native-роли: high / medium / high, без закрепления модели |
-| Skills home | Установить `agent-harness` и шесть `harness-*` skills, включая doc-author/doc-review с их ресурсами |
+| Skills home | Установить `agent-harness` и семь навыков `harness-*`, в том числе `harness-mode` и ресурсы для работы с документацией |
 | `harness-machine.json` в Codex home | Записать package root, version, overlay и state location |
 | `hooks.json` в Codex home | Добавить/обновить собственную SessionStart-группу, сохранив чужие handlers |
 | `agent-harness-hook.py` в Codex home | Создать статический launcher к `tools/session.py` выбранного пакета |
