@@ -514,7 +514,7 @@ def _finish_creation(supervisor, document):
     supervisor._save('prepared plan-quality creation committed; original identity/deadline retained')
 
 
-def recover_creation(supervisor, contract, cwd, *, max_rounds=None):
+def recover_creation(supervisor, contract, cwd, *, max_rounds=None, model_profile=None):
     """Only explicit same-create retry recovers a prepared headless creation."""
     from .core import snapshot
     from .work_contract import legacy_contract, source_revision
@@ -528,6 +528,8 @@ def recover_creation(supervisor, contract, cwd, *, max_rounds=None):
     document = _read(supervisor, prepared[0]['document_ref'])
     state = document['material']['state']
     validate(state, STATE_SCHEMA)
+    if state['environment'].get('model_profile') != (model_profile or 'inherited_installed_config'):
+        raise HarnessError('Explicit creation recovery model profile conflict')
     if (document['schema_version'] != 1 or document['contract'] != contract
             or prepared[0]['contract_digest'] != digest(contract) or prepared[0]['state_digest'] != digest(state)
             or state['status'] != 'NEW' or state['attempts_used'] != 0 or state['agents'] or state['plan_path'] is not None
@@ -822,7 +824,7 @@ def _verified_assessment_record(supervisor, record, accounting):
     intent = accounting['intents'].get(record['invocation_id'])
     if completion is None or intent is None:
         raise HarnessError('Plan-quality receipt invocation evidence missing')
-    post_invocation_guard(intent, completion, accounting)
+    post_invocation_guard(intent, completion, accounting, supervisor=supervisor)
     expected_refs = _refs(view, binding)
     if intent.get('capability_receipt_ref'):
         from .execution import provenance_ref

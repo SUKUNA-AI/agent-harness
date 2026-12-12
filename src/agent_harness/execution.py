@@ -99,6 +99,8 @@ class ProfileExecution:
     """Policy observer around a native client; never an MCP tool proxy."""
     def __init__(self, adapter, profile, binding):
         self.adapter, self.profile, self.binding = adapter, profile, binding
+        self.harness_route = getattr(adapter, "harness_route", None)
+        self.requested_model = getattr(adapter, "requested_model", None)
         from .tool_profiles import resolved_servers
         self.servers = resolved_servers(profile, binding["identity"]["root"],
             cache_root=binding["identity"]["cache_root"])

@@ -7,7 +7,8 @@ from pathlib import Path
 import time
 from typing import Any, TypedDict, cast
 
-from .agent_lifecycle import GlobalSlots, guard_invocations, invocation_timeout, post_invocation_guard, InvocationUnresolved, git
+from .agent_lifecycle import (GlobalSlots, guard_invocations, invocation_timeout, post_invocation_guard,
+                              completion_inputs, InvocationUnresolved, git)
 from .codex_execution import MAX_EVENT_BYTES, MAX_LOG_BYTES
 from .core import HarnessError, digest
 from .file_io import read_regular_file
@@ -250,7 +251,7 @@ def evidence_errors(supervisor, candidate_digest):
     if binding and (reviews[-1]["schema_version"] != 2 or reviews[-1]["payload"].get("review_binding") != binding):
         return ["final-review policy/schema subject mismatch"]
     try:
-        errors = _record_errors(records, reviews[-1], strict=supervisor.contract["schema_version"] == 2)
+        errors = _record_errors(records, reviews[-1], strict=supervisor.contract["schema_version"] == 2, supervisor=supervisor)
     except InvalidRawVerdict as error:
         return [str(error)]
     if binding:
@@ -303,7 +304,33 @@ def evidence_errors(supervisor, candidate_digest):
     return errors
 
 
-def _record_errors(records, record, *, strict=False):
+def _validate_subject(supervisor, verdict, binding):
+    """The same verdict rules apply to publication, replay and status."""
+    if binding:
+        from .completion_eligibility import validate_review
+        validate_review(supervisor.plan_progress()["requirements"], verdict)
+    elif supervisor.contract["schema_version"] == 1:
+        if (verdict["schema_version"] != 1 or set(verdict) != {"schema_version", "verdict", "findings"}
+                or verdict["verdict"] == "approved" and verdict["findings"]):
+            raise InvalidRawVerdict("expected v1 and no findings on approval")
+    else:
+        expected = {r["id"] for r in supervisor.contract["mission"]["requirements"]}
+        rows = verdict.get("requirements", [])
+        actual = [r["id"] for r in rows]
+        if verdict["schema_version"] != 2 or len(actual) != len(set(actual)) or set(actual) != expected:
+            raise HarnessError("Final review requirement coverage is missing or ambiguous")
+        proof = supervisor.plan_progress().get("requirements") or []
+        if supervisor.contract["mode"] == "native" and {r["id"] for r in proof} != expected:
+            raise InvalidRawVerdict("native requirement evidence is incomplete")
+        allowed = {row["id"]: set(row["evidence_ids"]) for row in proof}
+        if any(not row["evidence_ids"] or not set(row["evidence_ids"]) <= allowed.get(row["id"], set()) for row in rows if row["status"] == "accepted"):
+            raise HarnessError("Final review cites unknown or empty coverage evidence")
+        if verdict["verdict"] == "approved" and (verdict["findings"] or verdict["unrepresented_requirements"]
+                or any(r["status"] != "accepted" for r in rows)):
+            raise HarnessError("Original mission coverage does not permit final approval")
+
+
+def _record_errors(records, record, *, strict=False, supervisor=None):
     """Integrity of a known verdict is independent of whether it approves."""
     by_id = {r["record_id"]: r for r in records}
     completion = by_id.get(record["payload"]["completion_ref"])
@@ -319,9 +346,14 @@ def _record_errors(records, record, *, strict=False):
     if record["schema_version"] != completion["schema_version"] or completion["schema_version"] != intent["schema_version"]:
         return ["final-review receipt version subject mismatch"]
     binding = intent["payload"].get("review_binding")
-    if binding and (record["schema_version"] != 2 or record["payload"].get("review_binding") != binding
-            or record["input_refs"] != intent["input_refs"] or completion["input_refs"] != intent["input_refs"]):
+    if binding and (record["schema_version"] != 2 or record["payload"].get("review_binding") != binding):
         return ["final-review policy/schema subject mismatch"]
+    try:
+        if (record["input_refs"] != intent["input_refs"]
+                or completion["input_refs"] != completion_inputs(intent, completion, supervisor)):
+            return ["final-review invocation inputs differ"]
+    except (HarnessError, OSError, ValueError, KeyError, TypeError):
+        return ["final-review catalog unavailable or changed"]
     if strict:
         try:
             post_invocation_guard(intent, completion, {"intents": {intent["invocation_id"]: intent},
@@ -334,12 +366,14 @@ def _record_errors(records, record, *, strict=False):
         if hashlib.sha256(raw).hexdigest() != artifact["stdout_digest"]:
             return ["final-review artifact integrity conflict"]
         verdict = _raw_verdict(raw, _bound_schema(binding) if binding else "managed-review.schema.json")
+        if supervisor is not None:
+            _validate_subject(supervisor, verdict, binding)
         if verdict is None or any(record["payload"][key] != verdict[key] for key in ("verdict", "findings")):
             return ["final-review receipt differs from the raw reviewer verdict"]
         return []
     except InvalidRawVerdict:
         raise
-    except (OSError, ValueError, TypeError, KeyError):
+    except (HarnessError, OSError, ValueError, TypeError, KeyError):
         return ["final-review artifact unavailable"]
 
 
@@ -368,7 +402,7 @@ def review_candidate(supervisor, run, candidate):
             raise HarnessError("Final-review policy/schema subject mismatch")
         cached = [r for r in cached if r["schema_version"] == 2 and r["payload"].get("review_binding") == binding]
     if cached:
-        errors = _record_errors(receipt_records, cached[-1], strict=supervisor.contract["schema_version"] == 2)
+        errors = _record_errors(receipt_records, cached[-1], strict=supervisor.contract["schema_version"] == 2, supervisor=supervisor)
         if not errors and supervisor.contract["schema_version"] == 2:
             errors = evidence_errors(supervisor, candidate["digest"]) if cached[-1]["payload"]["verdict"] == "approved" else []
         if errors:
@@ -537,22 +571,9 @@ def review_candidate(supervisor, run, candidate):
     if hashlib.sha256(raw).hexdigest() != artifact["stdout_digest"]:
         raise HarnessError("Review completion artifact integrity conflict")
     verdict = _raw_verdict(raw, _bound_schema(binding) if binding else "managed-review.schema.json")
-    if binding:
-        from .completion_eligibility import validate_review
-        validate_review(supervisor.plan_progress()["requirements"], verdict)
-    elif supervisor.contract["schema_version"] == 2:
-        expected = {r["id"] for r in supervisor.contract["mission"]["requirements"]}
-        rows = verdict.get("requirements", [])
-        actual = [r["id"] for r in rows]
-        if verdict["schema_version"] != 2 or len(actual) != len(set(actual)) or set(actual) != expected:
-            raise HarnessError("Final review requirement coverage is missing or ambiguous")
-        proof = supervisor.plan_progress().get("requirements") or []
-        allowed = {row["id"]: set(row["evidence_ids"]) for row in proof}
-        if any(not row["evidence_ids"] or not set(row["evidence_ids"]) <= allowed.get(row["id"], set()) for row in rows if row["status"] == "accepted"):
-            raise HarnessError("Final review cites unknown or empty coverage evidence")
-        if verdict["verdict"] == "approved" and (verdict["findings"] or verdict["unrepresented_requirements"]
-                or any(r["status"] != "accepted" for r in rows)):
-            raise HarnessError("Original mission coverage does not permit final approval")
+    _validate_subject(supervisor, verdict, binding)
+    if completion["input_refs"] != completion_inputs(intent, completion, supervisor):
+        raise InvalidRawVerdict("unexpected completion inputs")
     run.assert_current(run.state(), run.contract())  # A read-only promise is insufficient.
     if supervisor.contract["schema_version"] == 2:
         _publish_verdict_record(receipts, receipt_index, intent, completion, candidate["digest"], "coverage",

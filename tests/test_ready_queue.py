@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -13,8 +14,13 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agent_harness.core import HarnessError, digest
 from agent_harness.failure_policy import classify, repair_decision
-from agent_harness.managed_execution import _check_backends, _run_ready
-from agent_harness.managed_review import _review_plan, _self_review
+from agent_harness.managed_execution import (_check_backends, _run_ready, _restore_unused_attempt,
+                                              _suppression_path, _pending_integration)
+from agent_harness.managed_review import _review_plan, _self_review, _validate_subject, InvalidRawVerdict
+from agent_harness.agent_lifecycle import completion_inputs
+from agent_harness.execution import ProfileExecution
+from agent_harness import plan_quality
+import test_plan_quality_creation as creation
 from agent_harness.scheduling import Scheduler, reviewer_route
 from agent_harness.work_contract import normalize
 from test_managed_scheduling import node
@@ -35,6 +41,93 @@ class ReadyQueueTests(unittest.TestCase):
             "mode": "managed", "budgets": {"max_concurrent_managed_agents": 2, "max_wall_seconds": 300},
             "acceptance": [{"id": "combined", "kind": "command", "required": True,
                             "argv": [sys.executable, "-V"], "timeout": 5}]})
+
+    def test_only_a_proven_unused_worker_attempt_can_be_restored(self):
+        agent = dict(id="left", status="spawned", attempts_used=1, attempt_id="left-1",
+                     invocation_ids=[], process_identity=None, max_attempts=1)
+        accounting = dict(intents={}, completions={})
+        self.assertTrue(_restore_unused_attempt(agent, accounting, "plan"))
+        self.assertEqual((agent["status"], agent["attempts_used"]), ("prepared", 0))
+        agent.update(status="spawned", attempts_used=2, attempt_id="left-2", max_attempts=2,
+                     invocation_ids=["one"], completion_ref="first")
+        accounting["intents"]["one"] = dict(node_id="left", plan_digest="plan", invocation_id="one")
+        self.assertFalse(_restore_unused_attempt(agent, accounting, "plan"))
+        accounting["completions"]["one"] = dict(attempt_id="left-1", record_id="first")
+        self.assertTrue(_restore_unused_attempt(agent, accounting, "plan"))
+        self.assertEqual((agent["status"], agent["attempt_id"], agent["attempts_used"]), ("failed", "left-1", 1))
+        agent["status"] = "spawned"
+        self.assertFalse(_restore_unused_attempt(agent, accounting, "plan"))
+
+    def test_recovery_keeps_saved_proof_and_single_staging_transaction(self):
+        self.supervisor.store = SimpleNamespace(path=lambda name: self.root / name)
+        self.assertIsNone(_suppression_path(self.supervisor))
+        proof = self.root / "native-suppression-proof.yaml"
+        proof.touch()
+        self.assertEqual(_suppression_path(self.supervisor), str(proof))
+        records = [dict(record_type="integration_intent", plan_digest="plan", node_id="slow", record_id="A")]
+        self.assertEqual(_pending_integration(records, "plan"), "slow")
+        with self.assertRaisesRegex(HarnessError, "Multiple"):
+            _pending_integration(records * 2, "plan")
+        records.append(dict(record_type="integration", plan_digest="plan", payload={"integration_intent_ref": "A"}))
+        self.assertIsNone(_pending_integration(records, "plan"))
+
+    def test_profile_change_cannot_finish_a_prepared_creation(self):
+        fixture = creation.PlanQualityCreationTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.initialize()
+        run, store, _, _ = fixture.interrupt_creation()
+        owner = SimpleNamespace(store=store, state_dir=fixture.original.state_dir)
+        before = store.events()
+        with patch.object(plan_quality, "_finish_creation") as finish:
+            with self.assertRaisesRegex(HarnessError, "model profile conflict"):
+                plan_quality.recover_creation(owner, fixture.original.contract, fixture.source,
+                                               max_rounds=2, model_profile="economy")
+            finish.assert_not_called()
+        self.assertEqual(store.events(), before)
+        self.assertFalse((run / "state.yaml").exists())
+        fixture.assert_no_calls()
+
+    def test_typed_review_rejects_contradictory_approval_and_unbound_evidence(self):
+        self.supervisor.contract = {"schema_version": 1, "mode": "native"}
+        verdict = {"schema_version": 1, "verdict": "approved", "findings": []}
+        _validate_subject(self.supervisor, verdict, None)
+        for changes in ({"schema_version": 2}, {"findings": ["defect"]}, {"requirements": []}):
+            with self.assertRaises(InvalidRawVerdict):
+                _validate_subject(self.supervisor, dict(verdict, **changes), None)
+        self.supervisor.contract.update(schema_version=2, mission={"requirements": [{"id": "req"}]})
+        proof = [{"id": "req", "status": "accepted", "evidence_ids": ["proof"]}]
+        self.supervisor.plan_progress = lambda: {"requirements": proof}
+        verdict.update(schema_version=2, requirements=deepcopy(proof), unrepresented_requirements=[])
+        _validate_subject(self.supervisor, verdict, None)
+        verdict["requirements"][0]["evidence_ids"] = ["foreign"]
+        with self.assertRaisesRegex(HarnessError, "unknown or empty"):
+            _validate_subject(self.supervisor, verdict, None)
+
+    def test_only_exact_verified_catalog_may_extend_completion_inputs(self):
+        self.supervisor.path = self.root
+        catalog = self.root / "catalog.json"
+        catalog.write_bytes(b"{}")
+        checksum = hashlib.sha256(catalog.read_bytes()).hexdigest()
+        intent = {"input_refs": ["profile"]}
+        completion = {"capability_receipt_ref": "profile", "client_version": "codex:1",
+                      "input_refs": ["profile", checksum], "payload": {"tool_artifacts": [
+                          {"path": "catalog.json", "sha256": checksum, "kind": "codex_catalog"}]}}
+        self.assertEqual(completion_inputs(intent, completion, self.supervisor), completion["input_refs"])
+        completion["input_refs"].append("extra")
+        self.assertNotEqual(completion_inputs(intent, completion, self.supervisor), completion["input_refs"])
+        catalog.write_bytes(b"modified")
+        with self.assertRaisesRegex(HarnessError, "digest mismatch"):
+            completion_inputs(intent, completion, self.supervisor)
+
+    def test_profile_execution_preserves_requested_model_and_route(self):
+        binding = {"identity": {"root": self.root, "cache_root": self.root}}
+        adapter = SimpleNamespace(harness_route=("private", "economy", "owner"), requested_model="sol")
+        with patch("agent_harness.tool_profiles.resolved_servers", return_value=[]):
+            wrapped = ProfileExecution(adapter, {}, binding)
+            self.assertEqual(wrapped.harness_route, adapter.harness_route)
+            self.assertEqual(wrapped.requested_model, "sol")
+            self.assertIsNone(ProfileExecution(object(), {}, binding).requested_model)
 
     def test_helper_and_profiled_task_backend_admission(self):
         self.plan["tasks"][0].update(role="helper", reasoning_effort="medium")
