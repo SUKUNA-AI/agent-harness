@@ -4,4 +4,4 @@
 [mcp_servers.harness_runs]
 command = "python"
 args = ["-I", "-B", "-m", "agent_harness.mcp_server", "--store", "/path/to/private/run-store"]
-enabled_tools = ["list_runs", "run_status"]
+enabled_tools = ["list_runs", "run_status", "run_next", "impact_summary", "usage"]

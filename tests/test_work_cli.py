@@ -28,7 +28,23 @@ class WorkCLITests(unittest.TestCase):
         self.assertEqual(FAKE.count(slow), 1)
         # This scenario cancels a live owned child. Natural completion after
         # three seconds races slower Windows CLI startup and cancellation IO.
-        self.fake.write_text(FAKE.replace(slow, "if mode=='slow':\n while True:time.sleep(0.05)"), encoding="utf-8")
+        discovery = """if 'app-server' in args:
+ for line in sys.stdin:
+  request=json.loads(line)
+  if 'id' not in request:continue
+  rows=[dict(id=name,model=name,hidden=False,isDefault=False,defaultReasoningEffort='high',
+             supportedReasoningEfforts=[dict(reasoningEffort=e) for e in ('low','medium','high','xhigh','max')])
+        for name in ('gpt-6.3-astra','gpt-6.2-sol')]
+  result={'data':rows,'nextCursor':None} if request['method']=='model/list' else {}
+  print(json.dumps(dict(id=request['id'],result=result)),flush=True)
+ raise SystemExit
+assert '--model' in args
+assert 'agents.enabled=false' in args
+"""
+        fake = (FAKE.replace("--json --output-schema", "--json --output-schema --model")
+                .replace("prompt=args[-1]", discovery + "prompt=args[-1]")
+                .replace("sid=str(uuid.uuid5", "sid=str(uuid.uuid4()) if 'HARNESS_FINAL_REVIEW' in prompt else str(uuid.uuid5"))
+        self.fake.write_text(fake.replace(slow, "if mode=='slow':\n while True:time.sleep(0.05)"), encoding="utf-8")
         self.run_dir = self.root / "private" / "run"
         self.environment = {**os.environ, "CODEX_HOME": str(self.root / "codex-home")}
         self.tool = Path(__file__).resolve().parents[1] / "tools" / "harness.py"
@@ -52,19 +68,43 @@ class WorkCLITests(unittest.TestCase):
         return ["--contract", str(task), "--cwd", str(self.source), "--codex", str(self.fake),
                 "--state-dir", str(self.root / "state")]
 
+    def test_managed_recipe_routes_worker_and_reviews_final_candidate(self):
+        from contextlib import redirect_stdout, redirect_stderr
+        import io
+        from agent_harness.cli import main
+        from agent_harness.work_cli import _adapter
+        from agent_harness.supervisor import Supervisor
+        for args in (["init", "--template="], ["add", "calc.py"],
+                     ["-c", "user.name=Fixture", "-c", "user.email=t@example.invalid", "commit", "-m", "base"]):
+            subprocess.run(["git", *args], cwd=self.source, env=self.environment, check=True, capture_output=True)
+        args = ["task", "fix", "Repair the value", "--root", str(self.source), "--write", "calc.py",
+                "--state-dir", str(self.root / "state"), "--run-dir", str(self.run_dir),
+                "--check", json.dumps([sys.executable, "-B", "-c", "from calc import VALUE; assert VALUE == 42"])]
+        out = io.StringIO()
+        with patch.dict(os.environ, {"CODEX_HOME": self.environment["CODEX_HOME"]}), redirect_stderr(out), redirect_stdout(out), \
+                patch("agent_harness.work_cli._adapter", return_value=_adapter(self.fake)):
+            self.assertEqual(main(args), 0, out.getvalue())
+        sup = Supervisor(self.run_dir, state_dir=self.root / "state")
+        sup.load()
+        self.assertEqual(sup.state["status"], "ACCEPTED")
+        self.assertEqual((self.source / "calc.py").read_text(), "VALUE = 0\n")
+        rows = [json.loads(p.read_bytes()) for p in sorted((self.run_dir / "model-usage").glob("*.json"))]
+        self.assertEqual([(r["role"], r["requested"]) for r in rows], [
+            ("owner", "gpt-6.2-sol"), ("coordinator", "gpt-6.3-astra"), ("reviewer", "gpt-6.3-astra")])
+
     def test_cli_repair_status_watch_report_and_accepted_resume(self):
         args = self.start_args("repair")
         watchdog = load(self.root / "task.yaml")["budgets"]["max_wall_seconds"]
         result = self.command("start", *args, watchdog=watchdog)
         self.assertEqual(result["status"], "ACCEPTED")
-        self.assertEqual(self.fake.with_suffix(".calls").read_text().splitlines(), ["exec", "resume"])
+        self.assertEqual(self.fake.with_suffix(".calls").read_text().splitlines(), ["exec", "resume", "exec"])
         status = self.command("status", "--summary", "--verify-evidence")
         self.assertTrue(status["evidence_current"])
         self.assertEqual(status["required_passed"], status["required_total"])
         self.assertEqual(self.command("watch", "--interval", "0.1", "--timeout", "2")["status"], "ACCEPTED")
         self.assertTrue(self.command("report")["evidence_current"])
         self.assertEqual(self.command("resume", "--codex", str(self.fake))["status"], "ACCEPTED")
-        self.assertEqual(len(self.fake.with_suffix(".calls").read_text().splitlines()), 2)
+        self.assertEqual(len(self.fake.with_suffix(".calls").read_text().splitlines()), 3)
 
     def test_cli_stop_cancels_live_owned_process_and_watch_reports_failure(self):
         process = subprocess.Popen(self.argv("start", *self.start_args("slow")), cwd=self.source,

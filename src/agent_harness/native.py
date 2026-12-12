@@ -1,11 +1,15 @@
-"""Optional bundled Rust backend: one request per process, never a daemon/cache.
+"""Optional bundled Rust backend: one-shot v1 and command-scoped bounded v2 streams.
 
 Only absence permits auto fallback. A present binary's validation, execution,
 deadline or protocol failures are errors, so acceptance cannot hide them.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
+import re
+import uuid
 import json
 import math
 import os
@@ -137,6 +141,138 @@ def backend_info():
         metadata = _verify_bundle(path)
         info["build_info"] = {key: metadata[key] for key in ("version", "protocol_version", "binary_sha256", "source_digest", "target", "rustc") if key in metadata}
     return info
+
+
+_stream = ContextVar("harness_native_stream", default=None)
+
+
+class _Stream:
+    process = None
+
+    def close(self):
+        from .runner import _terminate
+        p = self.process
+        if p is None:
+            return
+        self.process = None
+        try:
+            p.stdin.close()
+            p.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            _terminate(p, self.job)
+        finally:
+            self.job.close()
+            p.stdout.close()
+            p.stderr.close()
+
+    def request(self, path, op, data, timeout):
+        from .runner import _start_contained, _terminate
+        header = dict(protocol_version=2, operation=op, operation_version=1, request_id=uuid.uuid4().hex)
+        raw = json.dumps(dict(header, input=data, budget=dict(timeout_ms=timeout, max_response_bytes=65536)),
+                         ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode() + b"\n"
+        if len(raw) > 65536:
+            raise HarnessError("Native v2 input exceeds 64 KiB")
+        if self.process is None:
+            self.identity = (path, _stamp(path))
+            self.process, self.job = _start_contained([str(path), "--protocol-version", "2", "--stream"],
+                                                       stdin=subprocess.PIPE)
+        if self.identity != (path, _stamp(path)):
+            raise HarnessError("Native worker changed during command")
+        p = self.process
+        timer = threading.Timer(timeout / 1000 + 1, _terminate, (p, self.job))
+        timer.start()
+        try:
+            p.stdin.write(raw)
+            p.stdin.flush()
+            frame = p.stdout.readline(65537)
+            if not frame.endswith(b"\n") or len(frame) > 65536:
+                raise HarnessError("Native stream deadline, incomplete or oversized reply")
+            row = _strict_json(frame)
+            if (not isinstance(row, dict) or any(row.get(k) != v for k, v in header.items())
+                    or row.get("backend", {}).get("package_version") != __version__):
+                raise HarnessError("Native v2 reply identity mismatch")
+            if row.get("ok") is not True or not isinstance(row.get("output"), dict):
+                raise HarnessError("Native " + op + " refused: " + str(row.get("error", {}).get("code")))
+            return row["output"]
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            raise HarnessError(f"Native {op} transport failed: {error}") from error
+        finally:
+            timer.cancel()
+            timer.join()
+
+
+@contextmanager
+def session():
+    """Lazily reuse a worker in this context. No process survives its owner."""
+    if _stream.get() is not None:
+        yield _stream.get()
+        return
+    worker = _Stream()
+    token = _stream.set(worker)
+    try:
+        yield worker
+    finally:
+        _stream.reset(token)
+        worker.close()
+
+
+def lua_policy(source, context):
+    if _mode() == "python":
+        raise HarnessError("Lua policy requires the native backend")
+    with session() as worker:
+        return worker.request(find_binary(required=True), "lua_policy", dict(source=source, context=context), 1000)
+
+
+def hash_grouped(paths, *, max_bytes):
+    """Hash in order. Adjacent siblings can share pinned ancestors on Windows."""
+    from itertools import groupby
+    from .file_io import hash_regular_siblings
+
+    mode = _mode()
+    if mode == "native" or (mode == "auto" and os.name != "nt"):
+        return hash_files(paths, max_bytes=max_bytes)
+    # Decide before dispatch. Invalid binary metadata must still fail in auto.
+    if mode == "auto":
+        find_binary()
+    rows = []
+    for _, group in groupby(paths, key=lambda p: str(p.parent)):
+        rows.extend(hash_regular_siblings(list(group), max_bytes=max_bytes))
+    return rows
+
+
+def hash_files(paths, *, max_bytes):
+    """Batch verified hashes. Never substitute Python after a worker refusal."""
+    from .file_io import hash_regular_file
+    paths = [Path(p) for p in paths]
+    if type(max_bytes) is not int or max_bytes <= 0 or any(not p.is_absolute() for p in paths):
+        raise HarnessError("Expected absolute paths and a positive per-file bound")
+    mode = _mode()
+    binary = None if mode == "python" else find_binary(required=mode == "native")
+    if not binary:
+        return [dict(path=str(p), bytes=p.stat().st_size, sha256=hash_regular_file(p, max_bytes)) for p in paths]
+    result = []
+    with session() as worker:
+        pending, size = [], 0
+        def flush():
+            rows = worker.request(binary, "hash_files", dict(paths=pending, max_bytes=max_bytes), 30000).get("files")
+            if not isinstance(rows, list) or len(rows) != len(pending):
+                raise HarnessError("Native file count mismatch")
+            for name, row in zip(pending, rows, strict=True):
+                if (not isinstance(row, dict) or row.get("path") != name or type(row.get("bytes")) is not int
+                        or not 0 <= row["bytes"] <= max_bytes or not isinstance(row.get("sha256"), str)
+                        or not re.fullmatch("[0-9a-f]{64}", row["sha256"])):
+                    raise HarnessError("Invalid native file digest")
+            result.extend(rows)
+        for p in paths:
+            cost = len(json.dumps(str(p), ensure_ascii=False).encode()) + 140
+            if pending and (size + cost > 64000 or len(pending) == 256):
+                flush()
+                pending, size = [], 0
+            pending.append(str(p))
+            size += cost
+        if pending:
+            flush()
+    return result
 
 
 def invoke(request, timeout=120.0):

@@ -105,14 +105,17 @@ class ToolProfileIntegrationTests(unittest.TestCase):
 
     def test_serena_launch_is_lazy_worktree_bound_and_repeatable(self):
         from agent_harness import local_tool_integrations as local
-        def launcher(root, cache, executable="serena"):
+        def launcher(root, cache, executable="serena", python_lsp=None):
+            self.assertIsNone(python_lsp)
             return [sys.executable, "-I", str(Path(local.__file__).resolve()), "serena-stdio", "--executable", "/fixture/serena",
                 "--project", str(root), "--cache-root", str(cache)]
         with patch.object(local, "serena_stdio_argv", side_effect=launcher) as selected:
             profile = execution_profile("coding", self.source, cache_root=self.private)
             first = resolved_servers(profile, self.source, cache_root=self.private)[0]
             self.assertEqual(first["command"], profile["servers"][0]["command"])
-            self.assertIn(str(self.source), first["command"])
+            project = first["command"].index("--project") + 1
+            self.assertEqual(first["command"][project], str(self.source.resolve(strict=True)))
+            self.assertEqual(first["cwd"], first["command"][project])
             self.assertNotIn("help_argv", first)
             self.assertTrue(selected.called)
         malformed = builtin_profiles()["coding"]
@@ -142,11 +145,12 @@ class ToolProfileIntegrationTests(unittest.TestCase):
         for name in ("serena", "context7"):
             source = deepcopy(builtin_profiles()["coding-context7"])
             source["servers"] = [server for server in source["servers"] if server["id"] == name]
-            def launcher(root, cache, *, executable=name):
+            def launcher(root, cache, *, executable=name, python_lsp=None):
+                self.assertIsNone(python_lsp)
                 return [sys.executable, "-I", helper, name + "-stdio", "--executable", executable,
                     "--project", str(root), "--cache-root", str(cache)]
             with self.subTest(server=name), patch.object(local, name + "_stdio_argv", side_effect=launcher) as selected, \
-                    patch.dict(os.environ, {"PYTHONPATH": str(self.private), "PYTHONSTARTUP": str(self.private / "sitecustomize.py")}):
+                    patch.object(os, 'environ', {**os.environ, "PYTHONPATH": str(self.private), "PYTHONSTARTUP": str(self.private / "sitecustomize.py")}):
                 runtime = execution_profile(source, self.source, cache_root=self.private)
                 self.assertEqual(resolved_servers(runtime, self.source, cache_root=self.private)[0]["command"][1:3], ["-I", helper])
                 count = selected.call_count

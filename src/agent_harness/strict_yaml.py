@@ -68,23 +68,31 @@ _Loader.add_implicit_resolver("tag:yaml.org,2002:float", re.compile(r"^-?(?:0|[1
 def _bounds(value, depth=0, counter=None):
     counter = [0] if counter is None else counter
     counter[0] += 1
-    if depth > MAX_DEPTH or counter[0] > MAX_NODES:
+    if depth > MAX_DEPTH or counter[0] > MAX_NODES or (depth == MAX_DEPTH and type(value) in (dict, list)):
         raise StrictYAMLError("Structured input exceeds depth/node limit")
-    if type(value) not in (dict, list, str, int, float, bool, type(None)):
-        raise StrictYAMLError("Only JSON-compatible YAML values are permitted")
-    if isinstance(value, str) and len(value) > MAX_STRING:
-        raise StrictYAMLError("String exceeds field length limit")
-    if isinstance(value, float) and not math.isfinite(value):
-        raise StrictYAMLError("Nonfinite numbers are forbidden")
-    if isinstance(value, dict):
+    kind = type(value)
+    if kind is str:
+        if len(value) > MAX_STRING:
+            raise StrictYAMLError("String exceeds field length limit")
+        if not value.isascii():
+            try:
+                value.encode("utf-8")
+            except UnicodeError as error:
+                raise StrictYAMLError("Invalid Unicode scalar") from error
+    elif kind is float:
+        if not math.isfinite(value):
+            raise StrictYAMLError("Nonfinite numbers are forbidden")
+    elif kind is dict:
         for key, child in value.items():
             if not isinstance(key, str) or key == "<<":
                 raise StrictYAMLError("Invalid mapping key")
             _bounds(key, depth + 1, counter)
             _bounds(child, depth + 1, counter)
-    elif isinstance(value, list):
+    elif kind is list:
         for child in value:
             _bounds(child, depth + 1, counter)
+    elif kind is not int and kind is not bool and value is not None:
+        raise StrictYAMLError("Only JSON-compatible YAML values are permitted")
 
 
 def _schema(value):
@@ -105,6 +113,13 @@ def _equal(a, b):
     return json_equal(a, b)
 
 
+_JSON_TYPES = {
+    "object": (dict,), "array": (list,), "string": (str,), "integer": (int,),
+    "number": (int, float), "boolean": (bool,), "null": (type(None),),
+}
+_SCHEMA_KEYWORDS = frozenset({"$schema", "$id", "$defs", "$ref", "title", "description", "default", "examples", "type", "const", "enum", "properties", "required", "additionalProperties", "propertyNames", "minProperties", "maxProperties", "items", "prefixItems", "minItems", "maxItems", "uniqueItems", "minLength", "maxLength", "pattern", "format", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "dependentRequired"})
+
+
 def validate(value, schema):
     """Validate the supported JSON Schema vocabulary; unknown keywords fail closed.
 
@@ -114,7 +129,6 @@ def validate(value, schema):
     _bounds(value)
     schema = _schema(schema)
     root = schema
-    known = {"$schema", "$id", "$defs", "$ref", "title", "description", "default", "examples", "type", "const", "enum", "properties", "required", "additionalProperties", "propertyNames", "minProperties", "maxProperties", "items", "prefixItems", "minItems", "maxItems", "uniqueItems", "minLength", "maxLength", "pattern", "format", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "dependentRequired"}
 
     def visit(v, s, at="$", depth=0):
         if depth > MAX_DEPTH:
@@ -123,8 +137,8 @@ def validate(value, schema):
             return
         if s is False or not isinstance(s, dict):
             raise StrictYAMLError(at + ": schema forbids value")
-        unknown = set(s) - known
-        if unknown:
+        if not _SCHEMA_KEYWORDS.issuperset(s):
+            unknown = set(s) - _SCHEMA_KEYWORDS
             raise StrictYAMLError("Unsupported schema keywords: " + ", ".join(sorted(unknown)))
         if "$ref" in s:
             ref = s["$ref"]
@@ -137,11 +151,14 @@ def validate(value, schema):
             except (KeyError, TypeError):
                 raise StrictYAMLError("Unknown schema reference: " + ref) from None
             visit(v, target, at, depth + 1)
-        types = {"object": type(v) is dict, "array": type(v) is list, "string": type(v) is str, "integer": type(v) is int, "number": type(v) in (int, float), "boolean": type(v) is bool, "null": v is None}
         if "type" in s:
-            allowed = s["type"] if isinstance(s["type"], list) else [s["type"]]
-            if not any(types.get(t, False) for t in allowed):
-                raise StrictYAMLError(at + ": expected " + str(s["type"]))
+            declared = s["type"]
+            if isinstance(declared, list):
+                matches = any(type(v) in _JSON_TYPES.get(t, ()) for t in declared)
+            else:
+                matches = type(v) in _JSON_TYPES.get(declared, ())
+            if not matches:
+                raise StrictYAMLError(at + ": expected " + str(declared))
         if "const" in s and not _equal(v, s["const"]):
             message = "unsupported schema_version; migrate with a compatible harness" if at.endswith(".schema_version") else "value differs from const"
             raise StrictYAMLError(at + ": " + message)
@@ -236,7 +253,30 @@ def validate(value, schema):
     return value
 
 
-def loads(text, schema=None):
+def _json_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise StrictYAMLError("Duplicate JSON key")
+    return value
+
+
+# Dedicated reader for the supervisor's UTF-8 JSON Lines protocol. Never
+# reinterpret invalid JSON as YAML (tags, aliases, directives, bare scalars).
+_JSON_LINE = json.JSONDecoder(object_pairs_hook=_json_object)
+
+
+def loads(text, schema=None, *, json_line=False):
+    if json_line:
+        if not isinstance(text, bytes) or len(text) > MAX_BYTES:
+            raise StrictYAMLError("Invalid JSON line or byte limit exceeded")
+        try:
+            value = _JSON_LINE.decode(text.decode("utf-8"))
+        except (ValueError, RecursionError) as error:
+            raise StrictYAMLError("Invalid JSON line: " + str(error)[:256]) from error
+        if schema is not None:
+            return validate(value, schema)
+        _bounds(value)
+        return value
     if isinstance(text, bytes):
         text = text.decode("utf-8-sig")
     if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_BYTES:

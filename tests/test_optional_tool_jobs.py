@@ -104,7 +104,7 @@ class OptionalToolJobTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "COMPLETED", receipt)
         self.assertEqual(receipt["requested_conversion_mode"], "remote")
         self.assertEqual(receipt["actual_conversion_mode"], "remote")
-        self.assertEqual((Path(receipt["output_root"]) / "converted.md").read_text(), "МАЛЕНЬКИЙ ДОКУМЕНТ\n")
+        self.assertEqual((Path(receipt["output_root"]) / "converted.md").read_text(encoding="utf-8"), "МАЛЕНЬКИЙ ДОКУМЕНТ\n")
         self.assertEqual(receipt["input"]["sha256"], hashlib.sha256(self.document.read_bytes()).hexdigest())
         self.assertTrue(receipt["execution"]["process_tree_stopped"])
         self.assertFalse(identity_alive(receipt["execution"]["process_identity"]))
@@ -139,6 +139,23 @@ class OptionalToolJobTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_document_job(self.document_job(max_input_bytes=1))
         self.assertEqual(list(self.private.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 input aliases")
+    def test_document_aliases_preserve_input_boundary(self):
+        from test_path_identity import short_path
+        source = self.source.resolve()
+        alias = short_path(source)
+        if alias == source:
+            self.skipTest("8.3 aliases disabled on this volume")
+        outside = self.root / "outside.txt"
+        outside.write_bytes(self.document.read_bytes())
+        job = replace(self.document_job(), input_root=source)
+        with self.assertRaisesRegex(HarnessError, "below its input root"):
+            run_document_job(replace(job, input_path=short_path(outside)))
+        self.assertEqual(list(self.private.iterdir()), [])
+        receipt = run_document_job(replace(job, input_path=alias / self.document.name))
+        self.assertEqual(receipt["status"], "COMPLETED", receipt)
+        self.assertEqual(Path(receipt["input"]["path"]), self.document.resolve())
 
     def test_converter_version_mismatch_is_not_a_conversion(self):
         receipt = run_document_job(replace(self.document_job(), tool_version="wrong version"))

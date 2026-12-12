@@ -1,4 +1,4 @@
-# Контекст, snapshots и native backend — 1.7.0
+# Контекст, snapshots и native backend — 1.8.0
 
 Эта страница помогает выбрать минимальный инструмент для чтения проекта и
 понять его стоимость. Полные flags/defaults/exit codes —

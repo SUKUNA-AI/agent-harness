@@ -79,7 +79,8 @@ class NativeHttpDiagnosticsTests(unittest.TestCase):
             'permission:{hook:async()=>{}},mcp:{list:async()=>({data:[{name:"public-docs",status:{status:"connected"}}]})}});'
             'await hooks.prompt();')
         result = subprocess.run([shutil.which('node'), '--input-type=module', '-e', script], cwd=self.root,
-            env={'PATH': os.environ.get('PATH', ''), 'PWD': str(self.root), 'HARNESS_OPENCODE_GUARD_SPEC': str(spec_path)},
+            env={**{key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR') if key in os.environ},
+                'PATH': os.environ.get('PATH', ''), 'PWD': str(self.root), 'HARNESS_OPENCODE_GUARD_SPEC': str(spec_path)},
             capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
         value = json.loads(output.read_text())
@@ -102,9 +103,10 @@ class NativeHttpDiagnosticsTests(unittest.TestCase):
                 if path.endswith('/permission'): raise TimeoutError('must-not-persist-this-text')
                 raise AssertionError('unexpected route')
             def diagnostics(self): return {'requests': [{'route': '/api/session/{session}/permission', 'error_type': 'TimeoutError'}]}
-        self_root = self.root
+        # The real server receives the canonical working directory, including long Windows names.
+        self_root = self.root.resolve(strict=True)
         adapter = OpenCodeAdapter(sys.executable, environment={}).with_tool_config(render_opencode('baseline', self.root), root=self.root)
-        identity = {'binary': {'sha256': 'a'*64}, 'config_sources': []}
+        identity = {'binary': {'sha256': 'a'*64}, 'config_sources': [], 'transport_guard': None}
         with patch('agent_harness.opencode_qualification._capture_owned', return_value=subprocess.CompletedProcess([], 0, b'opencode 2.2.5\n', b'')), patch('agent_harness.opencode_qualification.input_identity', return_value=identity), patch('agent_harness.opencode_qualification.NativeServer', FailureServer):
             with self.assertRaises(TimeoutError):
                 qualify(adapter, root=self.root, role='worker', evidence_dir=Path(self.tmp.name)/'proof', timeout=30)

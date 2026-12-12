@@ -64,6 +64,9 @@ def third_party_licenses(metadata, destination):
             notices.append(supplied)
         if not notices:
             raise ValueError(f"Dependency {label} has no packaged license notice")
+        if package["name"] == "lua-src":
+            # The crate's own notice does not cover the embedded Lua interpreter.
+            notices.append(supplied.with_name("LUA-LICENSE"))
         out = destination / label
         out.mkdir(parents=True)
         for notice in notices:

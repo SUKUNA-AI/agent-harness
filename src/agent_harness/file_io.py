@@ -5,6 +5,8 @@ checks are not a filesystem sandbox or a lock against an external file writer.
 """
 from __future__ import annotations
 
+import hashlib
+from io import BytesIO
 import os
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
@@ -300,18 +302,54 @@ def _stamp(info, *, cross_api=False):
     return value if cross_api else (*value, info.st_ctime_ns)
 
 
+_BLOCK = 256 * 1024
+
+
 def _read_bounded(fd, limit):
-    chunks, total = [], 0
-    while total <= limit:
-        chunk = os.read(fd, min(65536, limit + 1 - total))
+    # Size comes from the pinned regular file, never from a caller's (possibly
+    # much larger) budget. In the ordinary case os.read returns the final bytes
+    # directly. Handle short reads without retaining a list of all chunks.
+    data = os.read(fd, limit) if 0 < limit <= 0x7fffffff else b""
+    if len(data) < limit:
+        with BytesIO() as output:
+            output.write(data)
+            del data
+            while output.tell() < limit:
+                chunk = os.read(fd, min(_BLOCK, limit - output.tell()))
+                if not chunk:
+                    break
+                output.write(chunk)
+            data = output.getvalue()
+    if len(data) != limit or os.read(fd, 1):
+        raise FileReadError("File input changed while reading or exceeds its byte limit")
+    return data
+
+
+def _matches_bytes(fd, data):
+    position = 0
+    while position < len(data):
+        chunk = os.read(fd, min(_BLOCK, len(data) - position))
+        if not chunk or chunk != data[position:position + len(chunk)]:
+            return False
+        position += len(chunk)
+    return not os.read(fd, 1)
+
+
+def _hash_bounded(fd, size):
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = os.read(fd, min(_BLOCK, remaining))
         if not chunk:
-            break
-        chunks.append(chunk)
-        total += len(chunk)
-    return b"".join(chunks)
+            raise FileReadError("File input changed during content verification")
+        digest.update(chunk)
+        remaining -= len(chunk)
+    if os.read(fd, 1):
+        raise FileReadError("File input changed during content verification")
+    return digest.hexdigest()
 
 
-def _read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False, *, parent) -> bytes | None:
+def _read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False, *, parent, hash_only=False) -> bytes | str | None:
     """Read a file of at most max_bytes; only a missing path may produce None.
 
     O_NONBLOCK prevents a raced FIFO from blocking before fstat rejects it.
@@ -336,37 +374,171 @@ def _read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False, *, p
              | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     fd = parent.open(flags)
     try:
-        opened = os.fstat(fd)
-        _regular(opened, path)
-        if _stamp(before, cross_api=True) != _stamp(opened, cross_api=True):
-            raise FileReadError(f"File input changed before reading: {path}")
-        data = _read_bounded(fd, max_bytes)
-        after = os.fstat(fd)
-        if len(data) > max_bytes:
-            raise FileReadError(f"File input changed while reading or exceeds its byte limit: {path}")
-        verified = after
-        if _VERIFY_CONTENT:
-            os.lseek(fd, 0, os.SEEK_SET)
-            if _read_bounded(fd, max_bytes) != data:
-                raise FileReadError(f"File input changed during content verification: {path}")
-            verified = os.fstat(fd)
-        last = path.lstat()
-        _regular(last, path)
-        if (_stamp(opened) != _stamp(after) or _stamp(after) != _stamp(verified)
-                or _stamp(before) != _stamp(last)
-                or _stamp(verified, cross_api=True) != _stamp(last, cross_api=True)):
-            raise FileReadError(f"File input changed while reading or exceeds its byte limit: {path}")
+        data = _verify_descriptor(fd, path, before, hash_only)
         parent.check()
         return data
     finally:
         os.close(fd)
 
 
-def read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False) -> bytes | None:
+def _verify_descriptor(fd, path, before, hash_only):
+    opened = os.fstat(fd)
+    _regular(opened, path)
+    if _stamp(before, cross_api=True) != _stamp(opened, cross_api=True):
+        raise FileReadError(f"File input changed before reading: {path}")
+    data = (_hash_bounded if hash_only else _read_bounded)(fd, opened.st_size)
+    after = os.fstat(fd)
+    verified = after
+    if _VERIFY_CONTENT:
+        os.lseek(fd, 0, os.SEEK_SET)
+        matches = _hash_bounded(fd, opened.st_size) == data if hash_only else _matches_bytes(fd, data)
+        if not matches:
+            raise FileReadError(f"File input changed during content verification: {path}")
+        verified = os.fstat(fd)
+    last = path.lstat()
+    _regular(last, path)
+    if (_stamp(opened) != _stamp(after) or _stamp(after) != _stamp(verified)
+            or _stamp(before) != _stamp(last)
+            or _stamp(verified, cross_api=True) != _stamp(last, cross_api=True)):
+        raise FileReadError(f"File input changed while reading or exceeds its byte limit: {path}")
+    return data
+
+
+def _check_drive_path(path):
+    # Match the native hash operation's local-drive, no-ADS/no-device rules.
+    if (len(path.drive) != 2 or not path.drive[0].isascii() or not path.drive[0].isalpha()
+            or len(path.parts) > 512):
+        raise FileReadError("Package path must be a local drive path")
+    for part in path.parts[1:]:
+        stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if (part.endswith((".", " ")) or ":" in part or "\0" in part
+                or stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+                or len(stem) == 4 and stem[:3] in ("COM", "LPT") and stem[3] in "0123456789\u00b9\u00b2\u00b3"):
+            raise FileReadError("Invalid Windows package path component")
+
+
+class _WindowsBatch:
+    """Hold only per-directory WinAPI bindings, never reusable file results."""
+
+    def __init__(self, parent):
+        import ctypes
+        from ctypes import wintypes
+
+        class BasicInfo(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_int64) for name in ("created", "access", "write", "change")] + [
+                ("attributes", wintypes.DWORD)]
+
+        self.basic_info = BasicInfo
+        self.buffer = ctypes.create_unicode_buffer(32768)
+        self.kernel = kernel = parent._handles[-1][0]
+        kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                       ctypes.c_void_p, wintypes.DWORD]
+        kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+        kernel.GetFileType.argtypes = [wintypes.HANDLE]
+        kernel.GetFileType.restype = wintypes.DWORD
+        kernel.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+        kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+        for _, handle in parent._handles:
+            self._stamp(handle, directory=True)
+
+    def _stamp(self, handle, *, directory=False):
+        import ctypes
+        info = self.basic_info()
+        if not self.kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if (info.attributes & 0x400 or bool(info.attributes & 0x10) != directory
+                or self.kernel.GetFileType(handle) != 1):
+            raise FileReadError("Unsupported Windows package handle")
+        return info.created, info.write, info.change, info.attributes
+
+    def _check_path(self, handle, path):
+        length = self.kernel.GetFinalPathNameByHandleW(handle, self.buffer, len(self.buffer), 0)
+        if not 0 < length < len(self.buffer):
+            raise FileReadError("Cannot verify opened package path")
+        actual = Path(self.buffer.value.removeprefix("\\\\?\\"))
+        if actual != path and actual != path.resolve(strict=True):  # 8.3 alias
+            raise FileReadError("Opened package path changed")
+
+    @contextmanager
+    def open(self, path):
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING, OPEN_REPARSE_POINT.
+        handle = self.kernel.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            before = self._stamp(handle)
+            self._check_path(handle, path)
+            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+        except BaseException:
+            self.kernel.CloseHandle(handle)
+            raise
+        try:
+            yield descriptor
+            if self._stamp(handle) != before:
+                raise FileReadError("Package file changed during verification")
+            self._check_path(handle, path)
+        finally:
+            os.close(descriptor)  # CRT owns the handle after open_osfhandle.
+
+
+def hash_regular_siblings(paths, *, max_bytes):
+    """Hash one absolute sibling group with fresh descriptors and two passes.
+
+    The directory chain stays pinned until every leaf has been verified. No
+    anchor or observation is shared between calls. Return actual verified sizes.
+    """
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a nonnegative integer")
+    if not paths:
+        return []
+    folder = paths[0].parent
+    for path in paths:
+        if not path.is_absolute() or ".." in path.parts or str(path.parent) != str(folder) or not path.name:
+            raise FileReadError("Expected normalized absolute sibling paths")
+        if os.name == "nt":
+            _check_drive_path(path)
+    rows = []
+    with ParentDirectory(paths[0]) as parent:
+        windows = _WindowsBatch(parent) if os.name == "nt" else None
+        for path in paths:
+            before = path.lstat()
+            _regular(before, path)
+            if before.st_size > max_bytes:
+                raise FileReadError(f"File input exceeds the {max_bytes} byte limit: {path}")
+            if windows:
+                parent.check()
+                with windows.open(path) as fd:
+                    sha256 = _verify_descriptor(fd, path, before, True)
+            else:
+                fd = parent.open(os.O_RDONLY | os.O_NONBLOCK, name=path.name)
+                try:
+                    sha256 = _verify_descriptor(fd, path, before, True)
+                finally:
+                    os.close(fd)
+            parent.check()
+            rows.append(dict(path=str(path), bytes=before.st_size, sha256=sha256))
+    return rows
+
+
+def _anchored_read(path, max_bytes, missing_ok, *, hash_only):
     try:
         with ParentDirectory(path) as parent:
-            return _read_regular_file(Path(path), max_bytes, missing_ok, parent=parent)
+            return _read_regular_file(Path(path), max_bytes, missing_ok, parent=parent, hash_only=hash_only)
     except FileNotFoundError:
         if missing_ok:
             return None
         raise
+
+
+def read_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False) -> bytes | None:
+    """Return verified bytes without a second file-sized allocation."""
+    return _anchored_read(path, max_bytes, missing_ok, hash_only=False)
+
+
+def hash_regular_file(path, max_bytes=DEFAULT_MAX_BYTES, missing_ok=False) -> str | None:
+    """SHA-256 hex of two matching, bounded passes under the same bindings."""
+    return _anchored_read(path, max_bytes, missing_ok, hash_only=True)

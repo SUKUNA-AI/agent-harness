@@ -2,7 +2,7 @@
 
 `benchmark_bundles.LocalTaskBundleAdapter` реализует concrete materialize/evaluate путь поверх существующих `BenchmarkRunner`, `CodexAdapter` и `Supervisor`. Это custom protocol `artifact-json-v1`: pinned исходники и JSON-артефакты с независимыми versioned ответами. Он не является raw importer или официальным evaluator SWE-bench, Terminal-Bench либо Aider и не создаёт leaderboard score.
 
-`benchmark_corpora.export_own_corpus(destination)` без сети и model calls экспортирует шесть задач версии `harness-custom-corpus-v1`, source refs, oracle refs, bridge, adapter source, toolchain profile и индекс. Возвращённые два suite descriptor можно включить в frozen manifest. Три внешних suite требуют настоящих pinned assets и своего явно выбранного протокола; экспорт не заполняет их выдуманными SHA. Объект corpus в исходном модуле версионирует вопросы, исходники, ответы и fault schedule; индекс содержит его digest.
+В репозитории разработчика `tests/benchmark_corpora.py` содержит проверочные данные. Функция `benchmark_corpora.export_own_corpus(destination)` без сети и model calls экспортирует шесть задач версии `harness-custom-corpus-v1`, source refs, oracle refs, bridge, adapter source, toolchain profile и индекс. Возвращённые два suite descriptor можно включить в frozen manifest. Три внешних suite требуют настоящих pinned assets и своего явно выбранного протокола; экспорт не заполняет их выдуманными SHA. Объект corpus в исходном модуле версионирует вопросы, исходники, ответы и fault schedule; индекс содержит его digest.
 
 | Task | Независимый oracle |
 |---|---|

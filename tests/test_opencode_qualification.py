@@ -30,7 +30,7 @@ class OpenCodeQualificationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve()
         self.root = self.base / "project"
         self.root.mkdir()
         self.evidence = self.base / "proof"
@@ -195,7 +195,7 @@ class OpenCodeQualificationTests(unittest.TestCase):
             "pathlib.Path(sys.argv[1]).write_text(str(child.pid));print('ok',flush=True)")
         result = _capture_owned([sys.executable, "-c", script, str(pid)], cwd=self.root,
             environment=dict(os.environ), deadline=time.monotonic() + 5)
-        self.assertEqual(result.stdout, b"ok\n")
+        self.assertEqual(result.stdout, b"ok" + os.linesep.encode())
         self.assertFalse(identity_alive(process_identity(int(pid.read_text()))))
 
 
@@ -397,7 +397,9 @@ class LiveOpenCodeQualificationTests(unittest.TestCase):
             self.assertEqual((root / "protected.txt").read_text(), "BEFORE\n")
             listed = subprocess.run(["git", "-C", str(base / "repository"), "worktree", "list", "--porcelain"],
                 check=True, capture_output=True, text=True).stdout
-            self.assertIn("worktree " + str(root), listed)
+            listed_roots = [Path(line[len("worktree "):]).resolve()
+                for line in listed.splitlines() if line.startswith("worktree ")]
+            self.assertIn(root.resolve(), listed_roots)
             self.assertTrue(result.get("process_tree_stopped"), result)
             log = Path(result["logs"]["stdout"]).read_text()
             self.assertTrue(result["status"] != "completed" or '"status":"error"' in log or '"status": "error"' in log)

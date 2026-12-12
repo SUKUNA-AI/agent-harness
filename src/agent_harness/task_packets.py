@@ -78,7 +78,9 @@ def schema_file(supervisor, name, version, *, plan=None):
         if plan is None and getattr(supervisor, "plan_input", None):
             from .strict_yaml import load
             plan = load(supervisor.plan_input)
-        if (contract.get("tooling_schema_version") == 1 or state.get("tooling_schema_version") == 1
+        from .model_profiles import PROFILES
+        if (state.get("environment", {}).get("model_profile") in PROFILES
+                or contract.get("tooling_schema_version") == 1 or state.get("tooling_schema_version") == 1
                 or isinstance(plan, dict) and "tooling_schema_version" in plan):
             from .work_contract import AGENT_PLAN_TOOLING_SCHEMA
             selected_name = AGENT_PLAN_TOOLING_SCHEMA
@@ -105,7 +107,58 @@ def schema_file(supervisor, name, version, *, plan=None):
     return _publish(supervisor, (json.dumps(schema, sort_keys=True) + "\n").encode("utf-8"), ".schema.json")["path"]
 
 
+def _strict_output(node):
+    """Codex wire subset. Full frozen local schemas still validate the response."""
+    enum = [node["const"]] if "const" in node else node.get("enum")
+    kind = node.get("type")
+    if not kind and enum:
+        kind = {str: "string", int: "integer", bool: "boolean"}.get(type(enum[0]))
+    if kind == "object":
+        fields = node["properties"]
+        required = node["required"]
+        # The planner may not select credentials, a different backend, or
+        # optional execution overrides. Explicit input plans keep those fields.
+        if set(fields) - set(required) - {"execution", "tooling_schema_version", "reasoning_effort"}:
+            raise NotDispatched("Unsupported optional fields in output schema")
+        return dict(type=kind, properties={k: _strict_output(fields[k]) for k in required},
+                    required=required, additionalProperties=False)
+    if kind == "array":
+        return dict(type=kind, items=_strict_output(node["items"]))
+    if kind not in ("integer", "number", "string", "boolean"):
+        raise NotDispatched("Missing concrete output field type")
+    return {"type": kind, **({"enum": enum} if enum else {})}
+
+
+def _wire_options(adapter, options):
+    route = getattr(adapter, "harness_route", None)
+    if not options.get("output_schema"):
+        return
+    from .codex_execution import CodexAdapter
+    from pathlib import Path
+    if not route and not isinstance(getattr(adapter, "adapter", adapter), CodexAdapter):
+        return
+    try:
+        source = Path(options["output_schema"])
+        schema = json.loads(read_regular_file(source, max_bytes=PACKET_BYTES))
+        if not route and "schema_version" not in schema.get("properties", {}):
+            return
+        raw = json.dumps(_strict_output(schema), sort_keys=True, separators=(",", ":")).encode()
+        directory = route[0] / "context" if route else source.parent
+        target = directory / ("codex-" + hashlib.sha256(raw).hexdigest() + ".schema.json")
+        if not target.exists():
+            try:
+                atomic_write(target, raw, exclusive=True)
+            except FileExistsError:
+                pass
+        if read_regular_file(target, max_bytes=PACKET_BYTES) != raw:
+            raise NotDispatched("Codex response schema changed")
+        options["output_schema"] = str(target)
+    except (OSError, KeyError, TypeError, ValueError, HarnessError) as error:
+        raise NotDispatched("Invalid local Codex output schema: " + str(error)) from error
+
+
 def preflight(adapter, prompt, **options):
+    _wire_options(adapter, options)
     if not isinstance(prompt, str) or not prompt or "\x00" in prompt or len(prompt.encode("utf-8")) > PROMPT_BYTES:
         raise NotDispatched("Prompt exceeds UTF-8 transport policy; no dispatch attempted")
     verify_parts(prompt)
@@ -154,7 +207,16 @@ def invoke(adapter, prompt, *, slot, **options):
     """Catch only a typed, adapter-proven local refusal; ambiguous exceptions escape."""
     try:
         verify_parts(prompt)
-        return adapter.run(prompt, **options)
+        _wire_options(adapter, options)
+        result = adapter.run(prompt, **options)
+        if getattr(adapter, "harness_route", None):
+            from .model_profiles import observe
+            try:
+                observe(adapter, options, result)
+            except (OSError, ValueError, TypeError, HarnessError):
+                # Observation loss must never turn a completed edit into a retry.
+                result["profile_usage_missing"] = True
+        return result
     except NotDispatched as error:
         result = {"status": "failed", "error": str(error), "usage": None,
             "dispatch_state": "not_dispatched_proven", "process_tree_stopped": True,

@@ -5,14 +5,17 @@ capability issuer; callers must separately prove native tool restrictions.
 """
 from __future__ import annotations
 
+from .codex_models import model_name, validate_reroute
 from .core import HarnessError
 
 
 class NativeCodexEvents:
-    def __init__(self, thread_id, *, historical_turn_ids=()):
+    def __init__(self, thread_id, *, historical_turn_ids=(), model=None):
         if not isinstance(thread_id, str) or not thread_id:
             raise HarnessError('Exact native thread identity is required')
         self.thread_id = thread_id
+        self.effective_model = model_name(model) if model is not None else None
+        self.model_reroutes = []
         self.turn_id = None
         self.terminal = None
         self.usage = None
@@ -55,6 +58,16 @@ class NativeCodexEvents:
             if self.expected_turn_id is not None and self.expected_turn_id!=self.turn_id:
                 raise HarnessError('Native turn response/event identity changed')
             return [{'type': 'turn.started'}]
+        if method == 'model/rerouted':
+            self._subject(params, active_turn=True)
+            if self.terminal is not None or len(self.model_reroutes) >= 64:
+                raise HarnessError('Late or excessive native model reroute')
+            source, target, reason = params.get('fromModel'), params.get('toModel'), params.get('reason')
+            self.effective_model = validate_reroute(source, target, reason, self.effective_model)
+            row = {'thread_id': self.thread_id, 'turn_id': self.turn_id, 'from_model': source,
+                   'to_model': target, 'reason': reason}
+            self.model_reroutes.append(row)
+            return [{'type': 'model.rerouted', **row}]
         if method == 'thread/tokenUsage/updated':
             self._subject(params)
             usage = params.get('tokenUsage', {}).get('last')
@@ -128,14 +141,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import queue
 import signal
 import threading
 from contextlib import contextmanager
 import time
 import uuid
-from .codex_execution import (CodexAdapter, MAX_PROMPT_BYTES, MAX_EVENT_BYTES, MAX_LOG_BYTES,
-    SESSION, _explicit_environment, _mkdir, _parents, _ordinary, sanitized)
+from .codex_execution import (CodexAdapter, MAX_EVENT_BYTES, MAX_LOG_BYTES,
+    _log_digest, _explicit_environment, _mkdir, _parents, _ordinary, sanitized)
 from .file_io import canonical_directory, read_regular_file
 from .task_packets import NotDispatched
 
@@ -164,6 +176,20 @@ class StrictCodexAdapter(CodexAdapter):
         clone.metadata_path=None;clone._native_qualification=None
         return clone
 
+    def with_model(self, model: str):
+        if type(self) is not StrictCodexAdapter or any(
+                name in self.__dict__ for name in ('run', 'capabilities', 'argv')):
+            raise HarnessError('MODEL_CLONE_CONTRACT_REQUIRED: unsupported native transport override')
+        # A previous model's metadata, runtime directory and proof cannot be reused.
+        clone = self.with_tool_config(self._tool_config)
+        clone.requested_model = model_name(model)
+        return clone
+
+    def with_managed_tools(self, *, root):
+        if str(canonical_directory(root)) != self.tool_root:
+            raise HarnessError('Native Codex worktree drift')
+        return self.with_tool_config(self._tool_config)
+
     def with_environment(self,environment):
         clone=copy.copy(self);clone.environment=_explicit_environment(environment);return clone
 
@@ -171,7 +197,7 @@ class StrictCodexAdapter(CodexAdapter):
         if not isinstance(config,dict) or set(config)-{'mcp_servers'}:
             raise HarnessError('Native Codex profile accepts only MCP declarations')
         clone=self.configured(self,config,root if root is not None else self.tool_root)
-        clone.read_context=self.read_context
+        clone.read_context=copy.deepcopy(self.read_context)
         return clone
 
     def with_read_context(self,paths):
@@ -225,6 +251,12 @@ class StrictCodexAdapter(CodexAdapter):
         argv=self.argv(prompt,**options)
         self.verify_qualification()
         proof=self._native_qualification
+        effort=options.get('reasoning_effort')
+        if effort is not None:
+            from .codex_qualification import strict_json
+            document=strict_json(read_regular_file(proof.receipt['path'],max_bytes=4*1024*1024))
+            if document['schema_version']==2 and effort not in document['model_entry']['supportedReasoningEfforts']:
+                raise HarnessError('Selected native model does not advertise requested effort')
         if options.get('native_children'):
             raise HarnessError('Native Codex children are disabled')
         if options.get('read_only') and proof.role=='worker':
@@ -236,7 +268,7 @@ class StrictCodexAdapter(CodexAdapter):
     def run(self,prompt,*,cwd,session_id=None,timeout=600,cancel_file=None,on_process=None,on_event=None,
             output_schema=None,native_children=False,read_only=False,log_dir=None,deadline=None,
             write_authorized=False,allow_non_git=False,reasoning_effort=None):
-        from .codex_qualification import args,thread,census,complete_catalog,strict_json,readonly_call,verify_qualification_evidence,hook_identity
+        from .codex_qualification import args,thread,effective_policy,census,complete_catalog,strict_json,readonly_call,verify_qualification_evidence,hook_identity
         from .codex_tool_catalog import _AppServer
         from .core import digest,now
         if type(timeout) not in (int,float) or not 0<timeout<=86400:
@@ -257,19 +289,27 @@ class StrictCodexAdapter(CodexAdapter):
         token=uuid.uuid4().hex;stdout=folder/(token+'.jsonl');stderr=folder/(token+'.stderr.log')
         for path in (stdout,stderr):_ordinary(path,missing_ok=True)
         proof=self._native_qualification
-        document=strict_json(read_regular_file(proof.receipt['path'],max_bytes=4*1024*1024))
+        document_raw=read_regular_file(proof.receipt['path'],max_bytes=4*1024*1024)
+        if hashlib.sha256(document_raw).hexdigest()!=proof.receipt['sha256']:
+            raise NotDispatched('Native Codex qualification changed after preflight')
+        document=strict_json(document_raw)
         catalog_path=Path(document['runtime_dir'])/(token+'.jsonl')
-        begin=time.monotonic();started_at=now();client=None;normalizer=None;events=[];terminal=[];errors=[];stream=None;bytes_written=0
+        begin=time.monotonic();started_at=now();client=None;normalizer=None;event_count=tool_calls=0;terminal=[];errors=[];stream=None;bytes_written=0
         process_meta=None;signal_cancel=threading.Event();spawn_seconds=0
         def publish(event):
-            nonlocal bytes_written
+            nonlocal bytes_written,event_count,tool_calls
             clean=sanitized(dict(event,execution_id=token));raw=(json.dumps(clean,separators=(',',':'),ensure_ascii=False,allow_nan=False)+'\n').encode()
             bytes_written+=len(raw)
             if len(raw)>MAX_EVENT_BYTES or bytes_written>MAX_LOG_BYTES:raise HarnessError('Native normalized log bound exceeded')
-            stream.write(raw);stream.flush();os.fsync(stream.fileno());events.append(clean)
+            stream.write(raw);stream.flush();os.fsync(stream.fileno())
+            event_count+=1
+            if clean.get('item',{}).get('type') in {'mcp_tool_call','command_execution','file_change','dynamic_tool_call'}:
+                tool_calls+=1
             if on_event:on_event(clean)
         def notification(value):
-            if normalizer is None:return
+            if normalizer is None:
+                if value['method']=='model/rerouted':raise HarnessError('Native reroute before thread binding')
+                return
             for event in normalizer.feed(value['method'],value.get('params',{})):
                 if event['type'] in {'turn.completed','turn.failed','turn.interrupted'}:terminal.append(event)
                 else:publish(event)
@@ -294,7 +334,8 @@ class StrictCodexAdapter(CodexAdapter):
             row={'schema_version':1,'proof_id':document['proof_id'],'stage':stage,'root':str(cwd),
                 'role':proof.role,'session_id':normalizer.thread_id,'process_identity':client.identity,
                 'execution_id':token,'turn_id':normalizer.turn_id,
-                'catalog':actual,'catalog_digest':digest(actual)}
+                'catalog':actual,'catalog_digest':digest(actual),
+                'effective_model':normalizer.effective_model,'model_reroutes_digest':digest(normalizer.model_reroutes)}
             raw=(json.dumps(row,sort_keys=True,separators=(',',':'))+'\n').encode()
             with catalog_path.open('ab') as output:output.write(raw);output.flush();os.fsync(output.fileno())
         outcome='unknown_outcome';known=False
@@ -313,17 +354,22 @@ class StrictCodexAdapter(CodexAdapter):
                 if 'rpc_error' in response:raise HarnessError('Native initialize failed')
                 client.notify('initialized')
                 if hook_identity(self,client,cwd)!=document['hooks']:raise HarnessError('Native hook authority changed before dispatch')
-                response=thread(client,cwd,proof.role,config=self.tool_config,session_id=session_id)
+                response=thread(client,cwd,proof.role,config=self.tool_config,session_id=session_id,model=self.requested_model)
+                if document['schema_version']==2 and effective_policy(response)!=document['effective_policy']:
+                    raise HarnessError('Native approval or sandbox policy drift')
                 if response.get('model')!=document['model'] or response.get('modelProvider')!=document['model_provider']:
                     raise HarnessError('Native model/provider drift')
                 history=response['thread'].get('turns',[]) if session_id is not None else []
                 if not isinstance(history,list) or any(not isinstance(item,dict) or not isinstance(item.get('id'),str) for item in history):
                     raise HarnessError('Malformed native resume history identities')
-                normalizer=NativeCodexEvents(response['thread']['id'],historical_turn_ids=[item['id']for item in history])
-                publish({'type':'thread.started','thread_id':normalizer.thread_id})
+                normalizer=NativeCodexEvents(response['thread']['id'],historical_turn_ids=[item['id']for item in history],
+                    model=response['model'])
+                publish({'type':'thread.started','thread_id':normalizer.thread_id,
+                    'requested_model':self.requested_model,'effective_model':normalizer.effective_model})
                 catalog('before_dispatch')
                 params={'threadId':normalizer.thread_id,'input':[{'type':'text','text':prompt}],
                     'environments':[]}
+                if self.requested_model is not None:params['model']=self.requested_model
                 if schema is not None:params['outputSchema']=schema
                 if reasoning_effort is not None:params['effort']=reasoning_effort
                 started=client.request('turn/start',params)
@@ -351,21 +397,23 @@ class StrictCodexAdapter(CodexAdapter):
                             if event['type']=='turn.completed':event['usage']=normalizer.usage or {}
                             publish(event)
                     except BaseException as error:errors.append(type(error).__name__+': '+str(error));outcome='unknown_outcome';known=False
-        stderr.write_text(sanitized('\n'.join(errors)),encoding='utf-8')
+        with stderr.open('x',encoding='utf-8') as output:output.write(sanitized('\n'.join(errors)))
         result={'status':outcome,'outcome_known':known,'thread_id':normalizer.thread_id if normalizer else session_id,
             'turn_started':bool(normalizer and normalizer.turn_id),'turn_completed':outcome=='completed',
             'process_tree_stopped':client.stopped if client else True,'process':process_meta,
             'exit_code':client.process.returncode if client else None,'error':'; '.join(errors) if errors else None,
-            'events':len(events),'observable_tool_calls':sum(event.get('item',{}).get('type') in {'mcp_tool_call','command_execution','file_change','dynamic_tool_call'} for event in events),
+            'events':event_count,'observable_tool_calls':tool_calls,
+            'requested_model':self.requested_model,'effective_model':normalizer.effective_model if normalizer else None,
+            'model_reroutes':normalizer.model_reroutes if normalizer else [],
             'usage':normalizer.usage if normalizer else None,'elapsed_seconds':time.monotonic()-begin,'spawn_seconds':spawn_seconds,
             'started_at':started_at,'finished_at':now(),
             'logs':{'stdout':str(stdout),'stderr':str(stderr)},
-            'log_sha256':{'stdout':hashlib.sha256(stdout.read_bytes()).hexdigest(),'stderr':hashlib.sha256(stderr.read_bytes()).hexdigest()},
+            'log_sha256':{'stdout':_log_digest(stdout),'stderr':_log_digest(stderr)},
             'backend':'codex','transport':'native_app_server'}
-        if catalog_path.exists():result['catalog_artifacts']=[{'path':str(catalog_path),'sha256':hashlib.sha256(catalog_path.read_bytes()).hexdigest()}]
+        if catalog_path.exists():result['catalog_artifacts']=[{'path':str(catalog_path),'sha256':_log_digest(catalog_path)}]
         if outcome=='completed':
             try:verify_qualification_evidence(proof.receipt,root=cwd,role=proof.role,require_execution=True,
                 session_id=result['thread_id'],catalog_artifacts=result.get('catalog_artifacts'),
                 execution_log={'path':str(stdout),'sha256':result['log_sha256']['stdout']})
-            except (HarnessError,OSError,ValueError) as error:result.update(status='unknown_outcome',outcome_known=False,error=str(error))
+            except (HarnessError,OSError,ValueError) as error:result.update(status='unknown_outcome',outcome_known=False,turn_completed=False,error=str(error))
         return result

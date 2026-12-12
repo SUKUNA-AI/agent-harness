@@ -21,9 +21,11 @@ import tempfile
 import tomllib
 import uuid
 
+from . import __version__ as VERSION
 from .file_io import FileReadError, read_regular_file, _stamp, ParentDirectory, parent_binding, verify_parent_binding
 
-VERSION = "1.7.0"
+EVENT_HOOKS = ("PreModelRequest", "PostModelRequest", "SubagentStart", "SubagentStop",
+               "Stop", "PreCompact", "PostCompact", "SessionEnd")
 START = "<!-- agent-harness:begin -->"
 END = "<!-- agent-harness:end -->"
 AUTO_COMPACT_TOKEN_LIMIT = 500000
@@ -724,6 +726,13 @@ def revert_config(before: str, installed: str, current: str, meta: dict) -> str:
 
 
 def redacted_diff(path: Path, old: bytes | None, new: bytes) -> str:
+    if path.name == "hooks.json":
+        # A compact user document may place every unrelated command on one line.
+        # Show changed, known event names without copying commands into the preview.
+        before = _hook_document(old)["hooks"]
+        after = _hook_document(new or None)["hooks"]
+        changed = [name for name in ("SessionStart", *EVENT_HOOKS) if before.get(name) != after.get(name)]
+        return "Hook changes (commands withheld): " + (", ".join(changed) or "metadata/format only")
     old_text, new_text = decode(old), decode(new)
     # Config context is zero: unrelated values are never copied into the report.
     lines = difflib.unified_diff(old_text.splitlines(), new_text.splitlines(), fromfile=str(path), tofile=str(path), n=0)
@@ -823,22 +832,26 @@ def _owned_hook_alias(handler, owned, launcher):
     return handler
 
 
-def hook_payload(package, home, owned_handler=None):
+def hook_payload(package, home, owned_handler=None, *, event=False):
     """A static launcher inherits stdin; event fields never become shell code."""
     script = package / "tools/session.py"
     if not script.is_file():
-        raise InstallError("Native SessionStart entrypoint missing from package")
-    launcher = home / "agent-harness-hook.py"
+        raise InstallError("Native session entrypoint missing from package")
+    launcher = home / ("agent-harness-event-hook.py" if event else "agent-harness-hook.py")
+    action = "event-hook" if event else "hook"
+    label = "event" if event else "SessionStart"
     interpreter = str(Path(sys.executable).absolute())
     argv = [interpreter, str(launcher)]
     command = _hook_command(argv)
-    payload = ("# Generated Agent Harness SessionStart launcher; stdin is inherited.\n"
+    payload = (f"# Generated Agent Harness {label} launcher; stdin is inherited.\n"
                f"# Entrypoint sha256: {digest(required_read(script))}\n"
                "import runpy, sys\n"
-               f"sys.argv = [{str(script)!r}, 'hook']\n"
+               f"sys.argv = [{str(script)!r}, {action!r}]\n"
                f"runpy.run_path({str(script)!r}, run_name='__main__')\n").encode("utf-8")
-    handler = {"matcher": "^(startup|resume|clear|compact|fork)$", "hooks": [
-        {"type": "command", "command": command, "timeout": 30, "additionalContextLimit": 5000}]}
+    handler = {"hooks": [{"type": "command", "command": command, "timeout": 30}]}
+    if not event:
+        handler["matcher"] = "^(startup|resume|clear|compact|fork)$"
+        handler["hooks"][0]["additionalContextLimit"] = 5000
     return launcher, payload, _owned_hook_alias(handler, owned_handler, launcher)
 
 
@@ -846,7 +859,8 @@ def _harness_commands(value):
     if isinstance(value, dict):
         for key, child in value.items():
             if key == "command" and isinstance(child, str) and (
-                    "agent-harness-hook" in child or "session.py" in child and "hook" in child):
+                    "agent-harness-hook" in child or "agent-harness-event-hook" in child
+                    or "session.py" in child and "hook" in child):
                 yield child
             yield from _harness_commands(child)
     elif isinstance(value, list):
@@ -868,22 +882,41 @@ def _hook_document(raw):
     return value
 
 
+def _register_events(hooks, previous, handler):
+    """Only update groups previously bound to this installation. Never adopt user events."""
+    for event in EVENT_HOOKS:
+        groups = hooks.setdefault(event, [])
+        if not isinstance(groups, list):
+            raise InstallError(f"{event} hook groups must be an array")
+        managed = [group for group in groups if any(_harness_commands(group))]
+        if managed != ([] if previous is None else [previous]):
+            raise InstallError(f"Unmanaged, missing, edited or duplicate harness hook for {event}")
+        if previous is None:
+            groups.append(handler)
+        else:
+            groups[groups.index(previous)] = handler
+
+
 def _revert_hooks(current, meta):
     value = _hook_document(current)
-    groups = value["hooks"].get("SessionStart", [])
-    if not isinstance(groups, list) or groups.count(meta["handler_after"]) != 1:
-        raise InstallError("Managed hook changed or duplicated; user hooks preserved")
-    index = groups.index(meta["handler_after"])
-    if meta["handler_before"] is None:
-        groups.pop(index)
-    else:
-        groups[index] = meta["handler_before"]
-    if not groups:
-        value["hooks"].pop("SessionStart", None)
+    changes = {"SessionStart": meta, **meta.get("events", {})}
+    for event, change in changes.items():
+        groups = value["hooks"].get(event, [])
+        if not isinstance(groups, list) or groups.count(change["handler_after"]) != 1:
+            raise InstallError("Managed hook changed or duplicated; user hooks preserved")
+        index = groups.index(change["handler_after"])
+        if change["handler_before"] is None:
+            groups.pop(index)
+        else:
+            groups[index] = change["handler_before"]
+        if not groups and not change.get("present_before"):
+            value["hooks"].pop(event, None)
     return value
 
 
-def plan(package: Path, home: Path, skills: Path, state: Path, overlay: Path, max_child_threads: int | None = None, adopt_hook_sha256: str | None = None) -> list[dict]:
+def plan(package: Path, home: Path, skills: Path, state: Path, overlay: Path,
+         max_child_threads: int | None = None, adopt_hook_sha256: str | None = None,
+         *, event_hooks: bool = False) -> list[dict]:
     if adopt_hook_sha256 is not None:
         if not isinstance(adopt_hook_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", adopt_hook_sha256):
             raise InstallError("--adopt-hook-sha256 requires a lowercase SHA-256 of one canonical SessionStart group")
@@ -966,6 +999,7 @@ def plan(package: Path, home: Path, skills: Path, state: Path, overlay: Path, ma
     regular_target(hook_path)
     hook_original = read(hook_path)
     hooks = _hook_document(hook_original)
+    present_before = set(hooks["hooks"])
     groups = hooks["hooks"].setdefault("SessionStart", [])
     if not isinstance(groups, list):
         raise InstallError("SessionStart hook groups must be an array")
@@ -1007,8 +1041,22 @@ def plan(package: Path, home: Path, skills: Path, state: Path, overlay: Path, ma
     # The launcher enters the same plan and ownership rules as roles/skills.
     add(launcher, launcher_bytes, "owned")
     hook_meta = {"handler_before": previous_handler, "handler_after": handler,
+        "present_before": "SessionStart" in present_before,
         "handler_digest": digest(canonical(handler)), "launcher_digest": digest(launcher_bytes),
         "trust": "requires_client_review", "runtime_qualification": "not_tested"}
+    # Opt-in follows the owned installation on update, never arbitrary file contents.
+    previous_events = prior["meta"].get("events") if prior else None
+    if event_hooks or previous_events:
+        previous_event = previous_events[EVENT_HOOKS[0]]["handler_after"] if previous_events else None
+        event_path, event_bytes, event_handler = hook_payload(package, home, previous_event, event=True)
+        _register_events(hooks["hooks"], previous_event, event_handler)
+        add(event_path, event_bytes, "owned")
+        hook_meta["events"] = {
+            name: {"handler_before": previous_event, "handler_after": event_handler,
+                   "present_before": name in present_before}
+            for name in EVENT_HOOKS
+        }
+        hook_meta["event_launcher_digest"] = digest(event_bytes)
     if adopted_digest is not None:
         hook_meta["adopted_group_digest"] = adopted_digest
     # Explicit adoption needs an ownership receipt even when old bytes happen
@@ -1571,8 +1619,24 @@ def verify(package: Path, home: Path, skills: Path, state: Path, native: bool = 
     return {"status": "failed" if errors else "structural_verified" if not native else "native_input_verified", "policy_version": VERSION, "errors": errors, "warnings": warnings, "active_instruction_file": str(selected_instructions(home)), "file_config_agents": agents, "effective_runtime_agents": "unknown_until_client_probe", "native": native_result, "hosted_work": "not_configured_by_local_files"}
 
 
-def doctor(package: Path, home: Path, skills: Path, state: Path) -> dict:
-    from .diagnostics import model_configuration
+def _event_inventory(home: Path) -> dict:
+    report = {"scope": "hooks.json_only", "trust": "unknown", "runtime": "not_tested"}
+    try:
+        hooks = _hook_document(read(home / "hooks.json"))["hooks"]
+        counts = {}
+        for event in ("SessionStart", *EVENT_HOOKS):
+            groups = hooks.get(event, [])
+            if not isinstance(groups, list):
+                raise InstallError("Invalid hook groups")
+            counts[event] = sum(1 for _ in _harness_commands(groups))
+        return {**report, "status": "read", "harness_command_counts": counts,
+                "duplicate_events": [key for key, count in counts.items() if count > 1]}
+    except (OSError, ValueError, RecursionError):
+        return {**report, "status": "unreadable_or_invalid"}
+
+
+def doctor(package: Path, home: Path, skills: Path, state: Path, cwd: Path | None = None) -> dict:
+    from .diagnostics import instruction_diagnostics, model_configuration
 
     parsed = tomllib.loads(decode(read(home / "config.toml")))
     names = ["codex", "git", "python", "python3", "node", "npm", "bash", "go"]
@@ -1583,6 +1647,9 @@ def doctor(package: Path, home: Path, skills: Path, state: Path) -> dict:
     }
     windows = parsed.get("windows", {})
     windows_sandbox = windows.get("sandbox", "not_explicit") if isinstance(windows, dict) else "invalid_type"
+    sources = [selected_instructions(home)]
+    if cwd:
+        sources.append(selected_instructions(cwd.absolute()))
     return {
         "schema_version": 1, "policy_version": VERSION,
         "platform": platform.platform(), "python": sys.version.split()[0],
@@ -1600,6 +1667,8 @@ def doctor(package: Path, home: Path, skills: Path, state: Path) -> dict:
         "package_root": str(package), "state_dir": str(state),
         "hosted_work": "local_codex_config_not_applicable", "arch_linux": "unverified",
         "model_configuration": model_configuration(home, parsed),
+        "instruction_diagnostics": instruction_diagnostics(sources, START, END),
+        "event_hooks": _event_inventory(home),
     }
 
 
@@ -1636,9 +1705,12 @@ def dispatch(command: str, argv: list[str]) -> int:
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--max-child-threads", type=int, help="Explicitly authorize a positive native child cap, persisted in machine overlay; independent of the number of logical lanes")
     parser.add_argument("--adopt-hook-sha256", help="Install only: explicitly adopt one existing harness SessionStart group matching its canonical SHA-256; preserve it for rollback")
+    parser.add_argument("--event-hooks", action="store_true", help="Install only: opt in to local session event hooks. Reinstall retains them. Client trust is separate.")
     args = parser.parse_args(argv)
     package, home, skills = args.package_root.resolve(), Path(os.path.abspath(args.codex_home)), Path(os.path.abspath(args.skills_home))
     try:
+        if args.event_hooks and command != "install":
+            raise InstallError("--event-hooks is valid only for install")
         if args.adopt_hook_sha256 is not None and command != "install":
             raise InstallError("--adopt-hook-sha256 is valid only for install")
         if args.max_child_threads is not None:
@@ -1649,12 +1721,13 @@ def dispatch(command: str, argv: list[str]) -> int:
         state = Path(os.path.abspath(args.state_dir or discovered_state))
         overlay = Path(os.path.abspath(args.machine_overlay or (state / "machine.json" if args.state_dir else discovered_overlay)))
         if command == "doctor":
-            result = doctor(package, home, skills, state)
+            result = doctor(package, home, skills, state, args.cwd)
         elif command == "verify":
             result = verify(package, home, skills, state, args.native, args.cwd)
         elif command == "install":
             with lock(state):
-                planned = plan(package, home, skills, state, overlay, args.max_child_threads, args.adopt_hook_sha256)
+                planned = plan(package, home, skills, state, overlay, args.max_child_threads,
+                               args.adopt_hook_sha256, event_hooks=args.event_hooks)
                 preview = {"status": "dry_run", "policy_version": VERSION, "changes": [{"path": str(p["path"]), "before_sha256": digest(p["before"]) if p["before"] is not None else None, "after_sha256": digest(p["after"]), "diff": redacted_diff(p["path"], p["before"], p["after"])} for p in planned]}
                 result = apply_plan(planned, state, package) if args.apply else preview
         elif command in ("rollback", "uninstall"):

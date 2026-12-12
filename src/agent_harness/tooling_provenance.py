@@ -20,7 +20,9 @@ from .strict_yaml import dumps, validate
 from .supervisor_store import _mkdir, _ordinary, _parents, atomic_write
 from .tool_profiles import inspect_cli
 
-MAX_SOURCE_BYTES = 64 * 1024 * 1024
+# Freeze a complete engineering checkout, including its ordinary docs/assets.
+# This finite input ceiling is independent of the smaller index output limit.
+MAX_SOURCE_BYTES = 256 * 1024 * 1024
 MAX_INDEX_BYTES = 64 * 1024 * 1024
 
 

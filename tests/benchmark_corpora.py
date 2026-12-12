@@ -6,11 +6,11 @@ all F-regressions. Real Codex interruption/compact/resume is a separate run.
 import json
 from pathlib import Path
 
-from . import strict_yaml
-from .benchmark_bundles import BUNDLE, ORACLE, _hash
-from .core import HarnessError, digest
-from .file_io import read_regular_file
-from .supervisor_store import SupervisorStore, atomic_write
+from agent_harness import strict_yaml
+from agent_harness.benchmark_bundles import BUNDLE, ORACLE, _hash
+from agent_harness.core import HarnessError, digest
+from agent_harness.file_io import read_regular_file
+from agent_harness.supervisor_store import SupervisorStore, atomic_write
 
 REVISION = "harness-custom-corpus-v1"
 CODE = {"src/service.py": "def total(values):\n    return sum(values)\n\ndef checkout(values):\n    return total(values)\n",
@@ -47,8 +47,8 @@ def export_own_corpus(destination):
             atomic_write(store.path(name), raw, exclusive=True)
             return {"path": name, "sha256": _hash(raw)}
         license_ref = put("provenance.txt", "Project-owned custom evaluation data authored in this repository. No third-party task assets imported. Repository distribution terms apply; no official dataset license or leaderboard equivalence asserted.\n")
-        evaluator = put("evaluator.py", read_regular_file(Path(__file__).with_name("benchmark_bundle_evaluator.py")))
-        adapter = put("adapter.py", read_regular_file(Path(__file__).with_name("benchmark_bundles.py")))
+        evaluator = put("evaluator.py", read_regular_file(Path(strict_yaml.__file__).with_name("benchmark_bundle_evaluator.py")))
+        adapter = put("adapter.py", read_regular_file(Path(strict_yaml.__file__).with_name("benchmark_bundles.py")))
         toolchain = put("toolchain.json", json.dumps({"profile": "artifact-json-v1", "python": ">=3.11", "network": "requires separately qualified deny boundary", "runtime": "existing CodexAdapter/Supervisor", "observed_qualification": "unavailable"}, sort_keys=True))
         tasks = []
         for item in CORPUS:

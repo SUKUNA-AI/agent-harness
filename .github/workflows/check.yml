@@ -1,5 +1,9 @@
 name: Portable harness checks
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -12,7 +16,12 @@ jobs:
         os: [windows-latest, ubuntu-latest]
         python: ['3.11', '3.13']
         # Keep the full suite on each platform below the hosted job time limit.
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        exclude:
+          - {os: ubuntu-latest, shard: 5}
+          - {os: ubuntu-latest, shard: 6}
+          - {os: ubuntu-latest, shard: 7}
+          - {os: ubuntu-latest, shard: 8}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -22,18 +31,39 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: python tools/release_check.py
-      - run: python tools/run_tests.py --shard ${{ matrix.shard }} --shards 4
-      - run: python -m pip install --disable-pip-version-check "mcp==2.3.0"
-      - run: python -I -B tools/check_mcp.py
+      - if: matrix.shard == 1
+        run: python tools/release_check.py
+      - run: python tools/run_tests.py --shard ${{ matrix.shard }} --shards ${{ matrix.os == 'windows-latest' && 8 || 4 }}
+      - if: matrix.shard == 1
+        run: python -m pip install --disable-pip-version-check "mcp==2.3.0"
+      - if: matrix.shard == 1
+        run: python -I -B tools/check_mcp.py
+      - name: Keep Harness tests out of Python packages and Git exports
+        if: matrix.shard == 1 && matrix.python == '3.13'
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check build
+          python -m build --outdir .test-tmp/packages
+          git archive --format=zip --output=.test-tmp/packages/source.zip HEAD
+          python -I -B - <<'PY'
+          from pathlib import Path
+          import sys, tarfile, zipfile
+          sys.path.insert(0, "tools")
+          from build_release import developer_path
+          files = list(Path(".test-tmp/packages").iterdir())
+          assert len(files) == 3 and {p.suffix for p in files} == {".whl", ".gz", ".zip"}
+          for path in files:
+              with (zipfile.ZipFile(path) if path.suffix != ".gz" else tarfile.open(path)) as pkg:
+                  names = pkg.namelist() if path.suffix != ".gz" else pkg.getnames()
+                  assert not any(developer_path(n) or n.endswith(".rs") for n in names)
+                  assert any(n.endswith("agent_harness/cli.py") for n in names)
+          PY
   native:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-latest, python: '3.13'}
-          - {os: windows-latest, python: '3.11'}
-          - {os: windows-latest, python: '3.13'}
+        os: [windows-latest, ubuntu-latest]
+        python: ['3.11', '3.13']
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,33 +73,22 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Early rollback, recovery and benchmark contracts
-        shell: python {0}
-        run: |
-          import sys
-          import unittest
-          sys.path[:0] = ["src", "tests"]
-          names = [
-              "test_boundary_spec.InstallationBoundaryTests.test_hooks_foreign_handler_idempotence_and_rollback",
-              "test_hook_adoption.HookAdoptionTests.test_addressed_rollback_preserves_new_user_group_and_restores_legacy",
-              "test_execution_durability.ExecutionDurabilityTests.test_successful_terminal_event_without_process_tree_cleanup_cannot_integrate",
-              "test_execution_durability.ExecutionDurabilityTests.test_cleanup_fixture_does_not_mask_pre_exec_failure",
-              "test_benchmark_runner.BenchmarkRunnerTests.test_full_cohort_executes_existing_engines_and_never_replays_completed_trials",
-              "test_managed_scheduling.ManagedSchedulingTests.test_managed_recovery_resumes_exact_workers_and_reconciles_already_applied_patch",
-              "test_managed_scheduling.ManagedSchedulingTests.test_fixture_diagnostic_keeps_the_exact_ownership_error",
-              "test_execution_durability.ExecutionDurabilityTests.test_integration_faults_reconcile_pre_post_and_completion_without_replay",
-              "test_managed_scheduling.ManagedSchedulingTests.test_recovery_rejects_foreign_worker_or_staging_before_any_model_spawn",
-              "test_managed_scheduling.ManagedSchedulingTests.test_all_recovery_variants_keep_child_live_during_delayed_bind",
-              "test_managed_process_fixture.ManagedFixturePublicationTests.test_real_child_consumes_only_a_closed_binding_marker",
-              "test_work_cli.WorkCLITests.test_cli_stop_cancels_live_owned_process_and_watch_reports_failure",
-              "test_work_cli.WorkCLITests.test_cli_cancellation_fixture_remains_live_during_a_slow_stop_request",
-          ]
-          result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromNames(names))
-          raise SystemExit(not result.wasSuccessful())
       - run: rustup toolchain install 1.90.0 --profile minimal
       - run: cargo +1.90.0 test --release --manifest-path native/Cargo.toml --locked
         working-directory: .
       - run: python tools/build_native.py
+      - name: Native stream, Lua limits and batch hashing
+        env:
+          AGENT_HARNESS_BACKEND: native
+        shell: python {0}
+        run: |
+          import sys, unittest
+          sys.path[:0] = ["src", "tests"]
+          from test_profiles_18 import ProfileTests
+          suite = unittest.TestSuite(ProfileTests(name) for name in
+                                     ("test_real_native_worker_and_lua_limits", "test_batch_hash_bounds_and_order"))
+          r = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(int(not r.wasSuccessful() or bool(r.skipped) or r.testsRun != 2))
       - name: Compiled LSP transport containment and protocol
         shell: python {0}
         run: |
@@ -101,9 +120,84 @@ jobs:
         env:
           AGENT_HARNESS_LSP_BACKEND: native
       - run: python tools/release_check.py
+      - name: Verify native platform archive, isolated install and rollback
+        shell: python {0}
+        run: |
+          import json, os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          from build_release import verify_archive
+          key = "windows-x86_64" if os.name == "nt" else "linux-x86_64"
+          work = Path(os.environ["RUNNER_TEMP"]) / "harness-distribution"
+          command = [sys.executable, "-B", "tools/build_release.py", "--require-platform", key]
+          candidate = json.loads(subprocess.check_output([*command, "--output-dir", work / "out"]))
+          repeat = json.loads(subprocess.check_output([*command, "--output-dir", work / "repeat", "--skip-smoke"]))
+          assert candidate["source_revision"] == os.environ["GITHUB_SHA"]
+          assert candidate["sha256"] == repeat["sha256"]
+          runtime = candidate["runtimes"][key]
+          assert runtime["sha256"] == repeat["runtimes"][key]["sha256"]
+          assert candidate["extracted_install_smoke"]["status"] == runtime["extracted_install_smoke"]["status"] == "passed"
+          dest = work / "extracted"
+          verified = verify_archive(runtime["archive"], extract_to=dest)
+          package = dest / verified["package_root"]
+          status = json.loads(subprocess.check_output([sys.executable, "-I", "-B", "tools/harness.py", "native", "status"],
+              cwd=package, env={**os.environ, "AGENT_HARNESS_BACKEND": "native"}))
+          assert status["selected"] == "native" and status["platform"] == key
+          assert Path(status["path"]).resolve().is_relative_to(package.resolve())
+          print(json.dumps(candidate, indent=2))
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-${{ runner.os }}-${{ matrix.python }}
           path: bin/
+          if-no-files-found: error
+          retention-days: 30
+
+  package:
+    needs: native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: native-*-3.13
+          path: ${{ runner.temp }}/native
+      - name: Assemble portable and platform packages from this run
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -R "$RUNNER_TEMP/native/native-Linux-3.13/linux-x86_64" bin/
+          cp -R "$RUNNER_TEMP/native/native-Windows-3.13/windows-x86_64" bin/
+          chmod 755 bin/linux-x86_64/harness-native
+          python -B tools/build_release.py --require-platform linux-x86_64 --require-platform windows-x86_64 \
+            --output-dir "$RUNNER_TEMP/dist" > "$RUNNER_TEMP/build.json"
+          python -I -B - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          from build_release import archive_members, developer_path, verify_archive
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          build = json.loads((tmp / "build.json").read_bytes())
+          assert set(build["runtimes"]) == {"windows-x86_64", "linux-x86_64"}
+          for item in (build, *build["runtimes"].values()):
+              archive = Path(item["archive"])
+              assert item["extracted_install_smoke"]["status"] == "passed"
+              assert verify_archive(archive)["source_revision"] == os.environ["GITHUB_SHA"]
+              for name, data, _ in archive_members(archive.read_bytes()):
+                  assert not developer_path(name) and not name.endswith(".rs"), name
+                  if item is build and name.endswith("/release-manifest.json"):
+                      (tmp / "dist/release-manifest.json").write_bytes(data)
+          PY
+          cd "$RUNNER_TEMP/dist"
+          test -s release-manifest.json
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-packages
+          path: ${{ runner.temp }}/dist/
           if-no-files-found: error
           retention-days: 30

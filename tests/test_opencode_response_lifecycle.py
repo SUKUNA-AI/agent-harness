@@ -91,7 +91,8 @@ if(completed.length)assert.equal(completed[0].request_sequence,1);
 assert.equal(rows.filter(row=>row.stage==="context").length,1);
 assert.equal(rows.filter(row=>row.stage==="before_dispatch").length,1);
 '''
-            env = {"PATH": os.environ.get("PATH", ""), "PWD": str(root),
+            env = {**{key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR") if key in os.environ},
+                   "PATH": os.environ.get("PATH", ""), "PWD": str(root),
                    "HARNESS_OPENCODE_GUARD_SPEC": str(spec),
                    "HARNESS_OPENCODE_GUARD_RUNTIME": str(runtime), "GUARD_URL": guard.as_uri()}
             result = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script, mode],

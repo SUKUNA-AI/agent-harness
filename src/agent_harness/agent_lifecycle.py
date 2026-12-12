@@ -42,7 +42,19 @@ class SlotWaitCancelled(HarnessError):
     """A persisted cancellation stopped global-slot admission."""
 
 
-def post_invocation_guard(intent, completion, accounting):
+def completion_inputs(intent, completion, supervisor=None):
+    """Only execution-time catalogs may extend the immutable intent inputs."""
+    refs = intent["input_refs"]
+    artifacts = completion["payload"].get("tool_artifacts")
+    if artifacts is None:
+        return refs
+    if supervisor is not None:
+        from .execution_receipts import verify_tool_artifacts
+        artifacts = verify_tool_artifacts(supervisor, completion)
+    return list(dict.fromkeys([*refs, *(row["sha256"] for row in artifacts)]))
+
+
+def post_invocation_guard(intent, completion, accounting, *, supervisor=None):
     """One strict receipt/accounting predicate for all managed v2 roles.
 
     A known failed invocation is resolved, never a successful task or plan.
@@ -60,7 +72,8 @@ def post_invocation_guard(intent, completion, accounting):
                 or accounting["intents"].get(invocation) != intent
                 or accounting["completions"].get(invocation) != completion
                 or any(completion[key] != intent[key] for key in
-                    ("project_id", "run_id", "task_id", "node_id", "attempt_id", "invocation_id", "plan_digest", "input_refs"))
+                    ("project_id", "run_id", "task_id", "node_id", "attempt_id", "invocation_id", "plan_digest", "capability_receipt_ref"))
+                or completion["input_refs"] != completion_inputs(intent, completion, supervisor)
                 or completion["payload"]["intent_ref"] != intent["record_id"]):
             raise InvocationUnresolved("Invocation subject/accounting is not exact")
         value = completion["payload"]
@@ -77,7 +90,7 @@ def post_invocation_guard(intent, completion, accounting):
         return value["outcome"]
     except InvocationUnresolved:
         raise
-    except (HarnessError, ValueError, KeyError, TypeError) as error:
+    except (HarnessError, OSError, ValueError, KeyError, TypeError) as error:
         raise InvocationUnresolved("Invalid invocation cleanup/subject evidence") from error
 
 
@@ -91,7 +104,7 @@ def guard_invocations(supervisor, *, accounting=None, node_ids=None):
             completion = accounting["completions"].get(invocation)
             if completion is None:
                 raise InvocationUnresolved("Invocation may have dispatched without a completion: " + intent["node_id"])
-            post_invocation_guard(intent, completion, accounting)
+            post_invocation_guard(intent, completion, accounting, supervisor=supervisor)
     return accounting
 
 
@@ -422,7 +435,7 @@ class Worktrees:
 WORKTREE_SCHEMA = {"type": "object", "additionalProperties": False, "properties": {
     "schema_version": {"const": 1}, "id": {"type": "string", "maxLength": 128},
     "path": {"type": "string", "maxLength": 16384}, "base_revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
-    "branch": {"type": ["string", "null"]}, "role": {"enum": ["owner", "reviewer", "architect", "diagnostician", "integrator"]},
+    "branch": {"type": ["string", "null"]}, "role": {"enum": ["owner", "reviewer", "helper", "architect", "diagnostician", "integrator"]},
     "ownership_token": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
     "created_at": {"type": "string", "format": "utc"}},
     "required": ["schema_version", "id", "path", "base_revision", "branch", "role", "ownership_token", "created_at"]}

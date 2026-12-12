@@ -49,6 +49,7 @@ GUARD_PACKAGE = {"name": "agent-harness-opencode-execution-guard", "version": "1
 GUARD_SOURCE = r'''import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import {pathToFileURL} from "node:url";
 const specPath = process.env.HARNESS_OPENCODE_GUARD_SPEC;
 if (!specPath) throw new Error("HARNESS_GUARD_SPEC_MISSING");
 const spec = JSON.parse(fs.readFileSync(specPath, "utf8"));
@@ -69,19 +70,29 @@ export default {id:"agent-harness.execution-guard",async setup(ctx) {
   const root=fs.realpathSync(ctx.location.directory);
   if(root!==spec.root || process.env.PWD!==root) throw new Error("HARNESS_GUARD_WORKTREE_MISMATCH");
   const allowed=new Set(spec.allowed_tools), latest=new Map();let sequence=0;
+  // CPython reports the 64-bit Windows volume identity; Node exposes the
+  // unsigned low32 serial. Keep full Python revalidation and normalize only
+  // the native Node comparison. Decimal strings avoid JSON precision loss.
+  const normalizeDevice=value=>process.platform==="win32"?(BigInt(value)&0xffffffffn):BigInt(value);
   const readContext=new Map((spec.read_context??[]).map(item=>[item.path,item]));
   const inside=target=>target===root || target.startsWith(root+path.sep);
   const contextFileOK=target=>{
     const item=readContext.get(target);
     if(!item)throw new Error("HARNESS_GUARD_READ_CONTEXT_UNDECLARED");
     const info=fs.lstatSync(target,{bigint:true});
-    if(!info.isFile() || info.isSymbolicLink() || info.dev!==BigInt(item.device) || info.ino!==BigInt(item.inode) || info.size!==BigInt(item.size)
+    if(!info.isFile() || info.isSymbolicLink() || info.dev!==normalizeDevice(item.device) || info.ino!==BigInt(item.inode) || info.size!==BigInt(item.size)
         || fs.realpathSync(target)!==target || crypto.createHash("sha256").update(fs.readFileSync(target)).digest("hex")!==item.sha256)
       throw new Error("HARNESS_GUARD_READ_CONTEXT_DRIFT");
   };
   const sourceOK=()=>{
     const value=crypto.createHash("sha256").update(fs.readFileSync(spec.guard_source_path)).digest("hex");
     if(value!==spec.guard_source_digest)throw new Error("HARNESS_GUARD_SOURCE_DRIFT");
+    if(spec.transport_guard) {
+      const item=spec.transport_guard;
+      if(fs.realpathSync(item.module_path)!==item.module_path
+          || crypto.createHash("sha256").update(fs.readFileSync(item.module_path)).digest("hex")!==item.sha256)
+        throw new Error("HARNESS_GUARD_TRANSPORT_SOURCE_DRIFT");
+    }
     for(const item of readContext.values())contextFileOK(item.path);
   };
   const connectedOK=async()=>{
@@ -220,6 +231,15 @@ export default {id:"agent-harness.execution-guard",async setup(ctx) {
     });
     event.response=new Response(body,{status:event.response.status,statusText:event.response.statusText,headers:event.response.headers});
   });
+  // Trusted host-side composition, not an extra native plugin or a profile
+  // chosen executable. Its exact original bytes join the core-issued proof.
+  // Qualification aborts before inference and never starts accounting.
+  if(spec.phase==="execution" && spec.transport_guard) {
+    sourceOK();
+    const module=await import(pathToFileURL(spec.transport_guard.module_path).href);
+    if(typeof module.default?.setup!=="function")throw new Error("HARNESS_GUARD_TRANSPORT_INTERFACE");
+    await module.default.setup(ctx);
+  }
 }};
 '''
 
@@ -237,6 +257,22 @@ def _remaining(deadline):
     if remaining <= 0:
         raise HarnessError("OpenCode qualification deadline exhausted")
     return remaining
+
+
+def _wait_primary_agent(server, agent, deadline):
+    """Native startup can precede asynchronous registration of configured agents.
+
+    Readiness is observed from the real catalog within the existing deadline;
+    the raw configuration and an available builtin agent are not admission.
+    """
+    while True:
+        _remaining(deadline)
+        agents = server.data("GET", "/api/agent")
+        if not isinstance(agents, list) or not all(isinstance(item, dict) for item in agents):
+            raise HarnessError("Invalid native agent catalog")
+        if any(item.get("id") == agent and item.get("mode") == "primary" for item in agents):
+            return agents
+        time.sleep(min(.05, _remaining(deadline)))
 
 
 def _capture_owned(argv, *, cwd, environment, deadline):
@@ -293,6 +329,24 @@ def _file_identity(path):
             "bytes": info.st_size, "mtime_ns": info.st_mtime_ns}
 
 
+def transport_guard_manifest(record):
+    """Validate an explicit supervisor-owned module; never infer trust from env."""
+    if record is None:
+        return None
+    if (not isinstance(record, dict) or set(record) != {"module_path", "sha256"}
+            or not isinstance(record["module_path"], str)
+            or not isinstance(record["sha256"], str)
+            or re.fullmatch(r"[a-f0-9]{64}", record["sha256"]) is None):
+        raise HarnessError("Invalid trusted transport guard descriptor")
+    path = Path(record["module_path"])
+    if not path.is_absolute() or str(path.resolve(strict=True)) != str(path):
+        raise HarnessError("Transport guard requires an exact ordinary absolute file")
+    raw = read_regular_file(path, max_bytes=MAX_RESPONSE)
+    if hashlib.sha256(raw).hexdigest() != record["sha256"]:
+        raise HarnessError("Trusted transport guard source changed")
+    return dict(record)
+
+
 def input_identity(adapter, root):
     """Recheck launch/config/root inputs without recording environment values."""
     root = canonical_directory(root)
@@ -331,7 +385,8 @@ def input_identity(adapter, root):
         "root": {"path": str(root), "device": info.st_dev, "inode": info.st_ino},
         "tool_config_digest": digest(adapter.tool_config), "config_sources": sources,
         "environment_digest": digest(environment),
-        "read_context": read_context_manifest([item["path"] for item in getattr(adapter, "read_context", ())])}
+        "read_context": read_context_manifest([item["path"] for item in getattr(adapter, "read_context", ())]),
+        "transport_guard": transport_guard_manifest(getattr(adapter, "transport_guard", None))}
 
 
 def read_context_manifest(paths):
@@ -726,13 +781,15 @@ def qualify(adapter, *, root, role, evidence_dir, session_id=None, timeout=60):
     environment = dict(adapter.environment if adapter.environment is not None else os.environ)
     environment["PWD"] = str(root)
     initial = input_identity(adapter, root)
+    transport_guard = initial["transport_guard"]
     _reject_unqualified_plugins(initial, environment, root)
     evidence_dir = canonical_directory(evidence_dir)
     evidence_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if evidence_dir == root or root in evidence_dir.parents:
         raise HarnessError("Native qualification evidence must be outside the worker worktree")
     stable = digest({"root": str(root), "role": role, "config": config, "read_context": read_context,
-        "binary": initial["binary"]["sha256"], "guard": hashlib.sha256(GUARD_SOURCE.encode()).hexdigest()})
+        "binary": initial["binary"]["sha256"], "guard": hashlib.sha256(GUARD_SOURCE.encode()).hexdigest(),
+        "transport_guard": transport_guard})
     guard_dir = evidence_dir.parent / ("guard-" + stable[:32])
     guard_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     files = [_write_owned(guard_dir / "index.js", GUARD_SOURCE.encode(), raw=True),
@@ -749,6 +806,8 @@ def qualify(adapter, *, root, role, evidence_dir, session_id=None, timeout=60):
         "phase": "qualification", "probe_path": str(probe_path), "marker": secrets.token_hex(24),
         "readiness_timeout_ms": min(30000, int(timeout * 1000)),
         "guard_source_path": str(guard_dir / "index.js"), "guard_source_digest": files[0]["sha256"]}
+    if transport_guard is not None:
+        spec["transport_guard"] = transport_guard
     _write_owned(spec_path, spec)
     config["plugins"] = [str(guard_dir)]
     config["policies"] = [*config.get("policies", []),
@@ -781,9 +840,7 @@ def qualify(adapter, *, root, role, evidence_dir, session_id=None, timeout=60):
                 raise HarnessError("EXACT_WORKTREE_MISMATCH: native location differs from process cwd")
             previous_session = check_session(server, session_id, root) if session_id is not None else None
             stage = "agent_catalog"
-            agents = server.data("GET", "/api/agent")
-            if not isinstance(agents, list) or not any(a.get("id") == agent and a.get("mode") == "primary" for a in agents):
-                raise HarnessError("Native controlled primary agent is unavailable")
+            agents = _wait_primary_agent(server, agent, deadline)
             stage = "plugin_catalog"
             plugins = server.data("GET", "/api/plugin")
             if not isinstance(plugins, list) or not any(p.get("id") == GUARD_ID for p in plugins):
@@ -881,6 +938,8 @@ def qualify(adapter, *, root, role, evidence_dir, session_id=None, timeout=60):
         # all subsequent execution processes, then close its proof by hash.
         atomic_write(spec_path, (json.dumps(spec, sort_keys=True, separators=(",", ":")) + "\n").encode())
         files.append({"path": str(spec_path), "sha256": hashlib.sha256(read_regular_file(spec_path)).hexdigest()})
+        if transport_guard is not None:
+            files.append({"path": transport_guard["module_path"], "sha256": transport_guard["sha256"]})
         identity = input_identity(clone, root)
         proof = {"schema_version": 1, "kind": "opencode-native-core-qualification", "proof_id": spec["proof_id"],
             "role": role, "root": str(root), "agent": agent, "identity": identity,
@@ -889,6 +948,7 @@ def qualify(adapter, *, root, role, evidence_dir, session_id=None, timeout=60):
             "catalog_digest": digest(catalog), "permissions": permissions,
             "mcp_status": mcp_status,
             "read_context": read_context,
+            "transport_guard": transport_guard,
             "exact_resume": {"same_session_after_cli_restart": True, "prior_marker_observed": True,
                 "missing_session_refused": True, "provider_inference": False},
             "created_at": datetime.now(timezone.utc).isoformat()}
@@ -925,6 +985,8 @@ def verify_qualification_evidence(ref, *, root, role, require_execution=False,
               "artifacts", "spec_path", "runtime_dir", "catalog", "catalog_digest", "permissions", "mcp_status", "exact_resume", "created_at"}
     if isinstance(proof, dict) and "read_context" in proof:
         fields.add("read_context")
+    if isinstance(proof, dict) and "transport_guard" in proof:
+        fields.add("transport_guard")
     if (not isinstance(proof, dict) or set(proof) != fields or proof["schema_version"] != 1
             or proof["kind"] != "opencode-native-core-qualification"
             or not isinstance(proof["identity"], dict)
@@ -939,7 +1001,10 @@ def verify_qualification_evidence(ref, *, root, role, require_execution=False,
     if read_context and role not in {"reviewer", "planner"}:
         raise HarnessError("Native read-context role changed")
     artifacts = proof["artifacts"]
-    if not isinstance(artifacts, list) or len(artifacts) != 4:
+    transport_guard = transport_guard_manifest(proof.get("transport_guard"))
+    if transport_guard != proof["identity"].get("transport_guard"):
+        raise HarnessError("Native transport guard input identity changed")
+    if not isinstance(artifacts, list) or len(artifacts) != 4 + (transport_guard is not None):
         raise HarnessError("Native qualification artifact closure incomplete")
     seen = set()
     for item in artifacts:
@@ -957,6 +1022,10 @@ def verify_qualification_evidence(ref, *, root, role, require_execution=False,
         raise HarnessError("Native guard specification subject changed")
     if spec.get("read_context", []) != read_context:
         raise HarnessError("Native guard read-context manifest changed")
+    if spec.get("transport_guard") != transport_guard:
+        raise HarnessError("Native transport guard specification changed")
+    if transport_guard is not None and {"path": transport_guard["module_path"], "sha256": transport_guard["sha256"]} not in artifacts:
+        raise HarnessError("Native transport guard artifact closure incomplete")
     if not require_execution:
         return proof
     if not session_id or not isinstance(catalog_artifacts, list) or not 1 <= len(catalog_artifacts) <= 64:

@@ -1,9 +1,12 @@
 //! Development conformance probe for the real public read-only library.
 //! This is not an advertised native wire operation or a Python consumer switch.
-use harness_native::fs_read::{self,Control};
+use harness_native::fs_read;
+#[cfg(target_os="linux")]
+use harness_native::fs_read::Control;
 use serde_json::json;
 use sha2::{Digest,Sha256};
 use std::path::Path;
+#[cfg(target_os="linux")]
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration,Instant};
 

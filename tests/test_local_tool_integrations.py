@@ -1,6 +1,7 @@
 """Optional tool launch/provenance unit checks and separately opt-in real tools."""
 from concurrent.futures import ThreadPoolExecutor
 import ast
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -30,6 +32,24 @@ class LocalToolIntegrationTests(unittest.TestCase):
         (self.source / "symbol.py").write_text("def shared_symbol(): return 'left'\n")
 
     def executable(self, text):
+        if os.name == "nt":
+            # Windows cannot execute a POSIX shebang. Reuse the installed Python
+            # console-script launcher stub, with an isolated synthetic ZIP body.
+            launcher = next((p for p in (Path(sys.executable).parent / "Scripts/pip.exe",
+                Path(sys.executable).parent / "pip.exe") if p.is_file()), None)
+            self.assertIsNotNone(launcher, "Windows Python console launcher required by fixture")
+            raw = launcher.read_bytes()
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                first = min(item.header_offset for item in archive.infolist())
+            boundary = raw.rfind(b"#!", 0, first)
+            self.assertTrue(raw.startswith(b"MZ") and boundary > 0)
+            body = io.BytesIO()
+            with zipfile.ZipFile(body, "w") as archive:
+                archive.writestr("__main__.py", text)
+            path = self.root / "fake_tool.exe"
+            path.write_bytes(raw[:boundary] + b'#!"' + os.fsencode(sys.executable)
+                + b'"\n' + body.getvalue())
+            return str(path)
         path = self.root / "fake_tool.py"
         path.write_text("#!" + sys.executable + "\n" + text)
         path.chmod(0o700)
@@ -41,10 +61,12 @@ class LocalToolIntegrationTests(unittest.TestCase):
         second = prepare_serena(self.source, self.root / "cache-b", executable=exe)
         self.assertNotEqual(first["project_state"], second["project_state"])
         self.assertNotEqual(first["environment"]["SERENA_HOME"], second["environment"]["SERENA_HOME"])
-        self.assertIn(str(self.source), first["argv"])
+        expected = str(self.source.resolve(strict=True))
+        self.assertEqual(first["argv"][first["argv"].index("--project") + 1], expected)
+        self.assertEqual(first["cwd"], expected)
         self.assertFalse((self.source / ".serena").exists())
         config = Path(first["environment"]["SERENA_HOME"]) / "serena_config.yml"
-        value = json.loads(config.read_text());value["projects"] = [str(self.source)];value["legitimate_native_default"] = False
+        value = json.loads(config.read_text());value["projects"] = [expected];value["legitimate_native_default"] = False
         config.write_text(json.dumps(value))
         self.assertEqual(prepare_serena(self.source, self.root / "cache-a", executable=exe)["argv"], first["argv"])
         value["agent_interface"] = "REPL";config.write_text(json.dumps(value))
@@ -63,17 +85,41 @@ class LocalToolIntegrationTests(unittest.TestCase):
 
     def test_context7_private_launcher_rejects_ambient_injection_and_code_drift(self):
         exe = self.executable("import sys\nprint('4.6.0' if '--version' in sys.argv else '--transport')\n")
-        with patch.dict(os.environ, {"NODE_OPTIONS": "--require fixture-injection", "HTTP_PROXY": "fixture-proxy", "CONTEXT7_API_KEY": "fixture-secret"}):
+        with patch.object(os, 'environ', {**os.environ, "NODE_OPTIONS": "--require fixture-injection", "HTTP_PROXY": "fixture-proxy", "CONTEXT7_API_KEY": "fixture-secret"}):
             invocation = prepare_context7(self.source, self.root / "context7", executable=exe)
         self.assertEqual(invocation["mode"], "public-anonymous")
         self.assertEqual(invocation["argv"][-2:], ["--transport", "stdio"])
-        self.assertEqual(invocation["cwd"], str(self.source))
+        self.assertEqual(invocation["cwd"], str(self.source.resolve(strict=True)))
         self.assertFalse({"NODE_OPTIONS", "HTTP_PROXY", "CONTEXT7_API_KEY"} & set(invocation["environment"]))
         self.assertNotEqual(invocation["environment"]["HOME"], os.environ.get("HOME"))
         self.assertIn("--implementation-digest", context7_stdio_argv(self.source, self.root / "context7", executable=exe))
-        Path(exe).write_text(Path(exe).read_text()+"# changed implementation\n")
+        Path(exe).write_bytes(Path(exe).read_bytes()+b"# changed implementation\n")
         with self.assertRaisesRegex(HarnessError, "IMPLEMENTATION_DRIFT"):
             prepare_context7(self.source, self.root / "context7", executable=exe, expected_implementation=invocation["implementation_digest"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for JavaScript stdio fixture")
+    def test_explicit_context7_script_runs_with_spaces_without_pathext_or_shebang(self):
+        for suffix in (".mjs", ".cjs"):
+            with self.subTest(suffix=suffix):
+                script = self.root / ("fixture server" + suffix)
+                script.write_text("""
+if (process.argv.includes('--version')) console.log('4.6.0');
+else if (process.argv.includes('--help')) console.log('--transport');
+else { console.log(JSON.stringify(process.argv.slice(2))); process.exitCode = 19; }
+""", encoding="utf-8")
+                # A PATHEXT search must not substitute a different executable.
+                script.with_suffix(suffix + ".exe").write_bytes(b"not an executable")
+                cache = self.root / ("cache" + suffix)
+                argv = context7_stdio_argv(self.source, cache, executable=str(script))
+                self.assertEqual(argv[argv.index("--executable") + 1], str(script.resolve()))
+                self.assertIn("--implementation-digest", argv)
+                result = subprocess.run(argv, cwd=self.source, input=b"", capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 19, result.stderr.decode(errors="replace"))
+                self.assertEqual(json.loads(result.stdout), ["--transport", "stdio"])
+                script.write_text("process.exitCode = 0", encoding="utf-8")
+                with self.assertRaisesRegex(HarnessError, "IMPLEMENTATION_DRIFT"):
+                    prepare_context7(self.source, cache, executable=str(script),
+                        expected_implementation=argv[argv.index("--implementation-digest") + 1])
 
     def test_outer_python_launchers_ignore_environment_before_importing_helper(self):
         poison = self.root / "startup-modules";poison.mkdir()
@@ -103,7 +149,7 @@ out=pathlib.Path(sys.argv[sys.argv.index('--out')+1])/'graphify-out';out.mkdir(p
         implementation.parent.mkdir(parents=True)
         implementation.write_text("MODE = 'initial'\n")
         frozen = source_snapshot(self.source)
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only-not-a-real-key",
+        with patch.object(os, 'environ', {**os.environ, "OPENAI_API_KEY": "fixture-only-not-a-real-key",
                                    "PYTHONHOME": str(self.root / "not-a-python-home")}):
             receipt = build_local_graph_index(self.source, self.root / "indexes", executable=exe)
         self.assertEqual(receipt["source_snapshot_digest"], frozen["digest"])

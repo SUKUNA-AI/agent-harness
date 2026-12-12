@@ -5,6 +5,8 @@ use serde_json::{json, Map, Value};
 use std::cell::Cell;
 use std::fmt;
 use std::io::{self, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub const MAX_REQUEST_BYTES: usize = 65_536;
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
@@ -139,27 +141,59 @@ fn error(code: ErrorCode, request: Option<&Request>) -> Value {
         }}})
 }
 
+fn hash_files(input: &Map<String, Value>, deadline: Instant) -> Result<Value, ErrorCode> {
+    use crate::fs_read::{verified_hash, ErrorKind};
+    let paths = input.get("paths").and_then(Value::as_array)
+        .filter(|paths| (1..=256).contains(&paths.len())).ok_or(ErrorCode::InvalidInput)?;
+    let limit = input.get("max_bytes").and_then(Value::as_i64)
+        .filter(|n| *n > 0).ok_or(ErrorCode::InvalidInput)? as u64;
+    if input.len() != 2 || !paths.iter().all(|p| p.as_str().is_some_and(|s| Path::new(s).is_absolute())) {
+        return Err(ErrorCode::InvalidInput);
+    }
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path = path.as_str().ok_or(ErrorCode::InvalidInput)?;
+        let (sha256, bytes) = verified_hash(Path::new(path), limit, deadline)
+            .map_err(|e| match e.kind {
+                ErrorKind::TooLarge => ErrorCode::CapacityExceeded,
+                ErrorKind::UnsupportedPlatform => ErrorCode::UnsupportedCapability,
+                _ => ErrorCode::InvalidInput,
+            })?;
+        files.push(json!({"path":path, "sha256":sha256, "bytes":bytes}));
+    }
+    Ok(json!({"files":files}))
+}
+
+fn execute(request: &Request, start: Instant) -> Result<Value, ErrorCode> {
+    if request.operation_version != 1 { return Err(ErrorCode::UnsupportedCapability); }
+    let deadline = start + Duration::from_millis(request.timeout_ms);
+    let result = match request.operation.as_str() {
+        "lua_policy" => crate::lua_policy::run(&request.input, deadline),
+        "hash_files" => hash_files(&request.input, deadline),
+        "capabilities" if !request.input.is_empty() => return Err(ErrorCode::InvalidInput),
+        "capabilities" => return Ok(json!({"protocol_versions":[1,2],"operations":[
+            {"operation":"snapshot","operation_version":1,"protocol_version":1},
+            {"operation":"repomap","operation_version":1,"protocol_version":1},
+            {"operation":"hash_files","operation_version":1,"protocol_version":2},
+            {"operation":"lua_policy","operation_version":1,"protocol_version":2},
+            {"operation":"capabilities","operation_version":1,"protocol_version":2}],
+            "stream_modes":if cfg!(any(target_os="linux", windows)) {vec![crate::lsp_session::capability()]} else {vec![]},
+            "limits":{"max_request_bytes":MAX_REQUEST_BYTES,"max_response_bytes":MAX_RESPONSE_BYTES,
+                "min_response_bytes":MIN_RESPONSE_BYTES,"max_depth":MAX_DEPTH,"max_nodes":MAX_NODES}})),
+        _ => return Err(ErrorCode::UnsupportedCapability),
+    };
+    if Instant::now() >= deadline { return Err(ErrorCode::InvalidInput); }
+    result
+}
+
 /// Returns a bounded response including its final LF, and a process exit status.
 pub fn dispatch(raw: &[u8]) -> (Vec<u8>, i32) {
+    let start = Instant::now();
     let request = match parse_strict(raw).and_then(|value| Request::decode(&value)) {
         Ok(request) => request,
         Err(code) => return (encode(&error(code,None),4096).unwrap_or_else(|_| b"{}\n".to_vec()),1),
     };
-    // Capabilities has no IO or user-directed work. Other operations define their own deadlines.
-    let _timeout_ms = request.timeout_ms;
-    let result = if request.operation != "capabilities" || request.operation_version != 1 {
-        Err(ErrorCode::UnsupportedCapability)
-    } else if !request.input.is_empty() {
-        Err(ErrorCode::InvalidInput)
-    } else {
-        Ok(json!({"protocol_versions":[1,2],"operations":[
-            {"operation":"snapshot","operation_version":1,"protocol_version":1},
-            {"operation":"repomap","operation_version":1,"protocol_version":1},
-            {"operation":"capabilities","operation_version":1,"protocol_version":2}],
-            "stream_modes":if cfg!(any(target_os="linux", windows)) {vec![crate::lsp_session::capability()]} else {vec![]},
-            "limits":{"max_request_bytes":MAX_REQUEST_BYTES,"max_response_bytes":MAX_RESPONSE_BYTES,
-                "min_response_bytes":MIN_RESPONSE_BYTES,"max_depth":MAX_DEPTH,"max_nodes":MAX_NODES}}))
-    };
+    let result = execute(&request, start);
     let (value,status) = match result {
         Ok(output) => (json!({"protocol_version":2,"operation":request.operation,
             "operation_version":request.operation_version,"request_id":request.request_id,

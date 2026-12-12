@@ -6,6 +6,7 @@ Recorded evidence is never promoted to a fresh workspace verification.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -168,7 +169,7 @@ class RunMetadataStore:
         self._validate(path, directory=True)
         return sorted(names)
 
-    def _read(self, *parts, missing_ok=False):
+    def _read(self, *parts, missing_ok=False, work_state=False):
         path = self.root.joinpath(*parts)
         try:
             before = self._validate(path)
@@ -189,8 +190,12 @@ class RunMetadataStore:
                 data = source.read(MAX_FILE_BYTES + 1)
             if len(data) > MAX_FILE_BYTES:
                 raise MetadataError("Metadata file exceeds the configured byte bound")
-            value = json.loads(data.decode("utf-8"), object_pairs_hook=_object,
-                               parse_constant=lambda _: (_ for _ in ()).throw(MetadataError("Non-finite JSON number")))
+            if work_state:
+                from .strict_yaml import loads
+                value = loads(data, "work-state.v4.schema.json")
+            else:
+                value = json.loads(data.decode("utf-8"), object_pairs_hook=_object,
+                                   parse_constant=lambda _: (_ for _ in ()).throw(MetadataError("Non-finite JSON number")))
             if not isinstance(value, dict):
                 raise MetadataError("Metadata JSON must be an object")
             _check_tree(value)
@@ -204,10 +209,12 @@ class RunMetadataStore:
         except (OSError, ValueError, RecursionError):
             raise MetadataError("Metadata is missing, inaccessible or invalid") from None
 
-    def _state(self, run_id):
+    def _state(self, run_id, *, missing_ok=False):
         if _id(run_id) is None:
             raise MetadataError("Invalid run identifier")
-        value = self._read(run_id, "state.json")
+        value = self._read(run_id, "state.json", missing_ok=True) if missing_ok else self._read(run_id, "state.json")
+        if value is None and missing_ok:
+            return None
         if type(value.get("schema_version")) is not int or value["schema_version"] != 1:
             raise MetadataError("Unsupported run state schema")
         if value.get("run_id") != run_id or _id(value.get("current_attempt")) is None:
@@ -313,9 +320,69 @@ class RunMetadataStore:
             raise MetadataError("Check metadata is invalid or exceeds its bounds") from None
         return _bounded(result)
 
+    def run_next(self, run_id):
+        summary = self.run_status(run_id)
+        unconfirmed = sum(1 for row in summary["checks"] if row["matches_recorded_candidate"] is not True
+                          or row["attempt_id"] != summary["current_attempt"]
+                          or row["recorded_status"] not in {"passed", "satisfied"})
+        if any(owner["needs_native_reconciliation"] for owner in summary["owners"]):
+            action = "reconcile_native_owners"
+        elif summary["recorded_status"] in {"blocked", "cancelled", "stopped", "unknown", "paused"}:
+            action = "inspect_blocker"
+        elif summary["recorded_status"] == "accepted":
+            action = "verify_evidence"
+        elif not summary["candidate_digest"]:
+            action = "inspect_candidate"
+        else:
+            action = "inspect_checks" if unconfirmed or not summary["checks"] else "verify_evidence"
+        return _bounded({"run_id": run_id, "recorded_status": summary["recorded_status"],
+                         "next": action, "checks_seen": len(summary["checks"]),
+                         "checks_unconfirmed": unconfirmed, "evidence_freshness": "not_checked"})
+
+    def impact_summary(self, run_id):
+        state = self._state(run_id)
+        candidate = _sha(state.get("candidate_digest"))
+        result = {"run_id": run_id, "candidate_digest": candidate, "changed": None,
+                  "added": None, "removed": None, "modified": None, "evidence_freshness": "not_checked"}
+        if not candidate:
+            return _bounded(result)
+
+        def files(snapshot, expected=None):
+            data = {k: v for k, v in snapshot.items() if k != "digest"}
+            raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            actual = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            if actual != snapshot.get("digest") or (expected and expected != actual) or not isinstance(data.get("files"), dict):
+                raise MetadataError("Invalid snapshot binding")
+            return data["files"]
+
+        before = files(self._read(run_id, "origin-baseline.json"))
+        after = files(self._read(run_id, "attempts", state["current_attempt"], "candidate.json"), candidate)
+        if self._state(run_id) != state:
+            raise MetadataError("Run changed during snapshot read")
+        result.update(added=len(after.keys() - before.keys()), removed=len(before.keys() - after.keys()),
+                      modified=sum(before[key] != after[key] for key in before.keys() & after.keys()))
+        result["changed"] = result["added"] + result["removed"] + result["modified"]
+        return _bounded(result)
+
+    def usage(self, run_id):
+        # Managed usage is available only in explicitly ID-named directories.
+        # Read the recorded projection, never follow state_dir, cwd or core_run.
+        state = self._state(run_id, missing_ok=True)
+        if state is None:
+            state = self._read(run_id, "state.yaml", work_state=True)
+            if state.get("run_id") != run_id:
+                raise MetadataError("Invalid managed run state identity")
+        metrics = state.get("metrics", {})
+        if not isinstance(metrics, dict):
+            raise MetadataError("Invalid usage metadata")
+        counts = {key: _integer(metrics.get(key), high=10**15) for key in
+                  ("model_invocations", "reported_usage_turns", "missing_usage_turns", "input_tokens", "output_tokens")}
+        return _bounded({"run_id": run_id, "usage": counts, "coverage": "unknown", "cost": "unavailable",
+                         "evidence_freshness": "not_checked"})
+
 
 def create_server(store):
-    """Build an SDK v2 server with exactly two read-only tools."""
+    """Build an SDK v2 server with bounded read-only tools."""
     try:
         from mcp.server import MCPServer
         from mcp.server.mcpserver.exceptions import ToolError
@@ -341,6 +408,30 @@ def create_server(store):
             return metadata.run_status(run_id)
         except (MetadataError, OSError, ValueError, TypeError):
             raise ToolError("Run metadata unavailable: invalid ID, scope, metadata or bounds") from None
+
+    @server.tool(annotations=annotations, structured_output=True)
+    def run_next(run_id: str) -> dict[str, object]:
+        """Suggest a read-only follow-up on recorded checks and owner status."""
+        try:
+            return metadata.run_next(run_id)
+        except (MetadataError, OSError, ValueError, TypeError):
+            raise ToolError("Next step unavailable: invalid ID, scope, metadata or bounds") from None
+
+    @server.tool(annotations=annotations, structured_output=True)
+    def impact_summary(run_id: str) -> dict[str, object]:
+        """Count recorded baseline-to-candidate file changes without exposing paths."""
+        try:
+            return metadata.impact_summary(run_id)
+        except (MetadataError, OSError, ValueError, TypeError):
+            raise ToolError("Impact unavailable: invalid ID, scope, metadata or bounds") from None
+
+    @server.tool(annotations=annotations, structured_output=True)
+    def usage(run_id: str) -> dict[str, object]:
+        """Read only allowlisted counters. Missing usage remains unknown."""
+        try:
+            return metadata.usage(run_id)
+        except (MetadataError, OSError, ValueError, TypeError):
+            raise ToolError("Usage unavailable: invalid ID, scope, metadata or bounds") from None
 
     return server
 

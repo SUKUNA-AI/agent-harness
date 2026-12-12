@@ -16,7 +16,7 @@ from agent_harness.codex_tool_catalog import _toml
 from agent_harness.core import HarnessError, digest
 from agent_harness.scheduling import Scheduler
 from agent_harness.strict_yaml import StrictYAMLError, validate
-from agent_harness.tooling_cli import dispatch
+from agent_harness.tooling_cli import _private_target, dispatch
 from agent_harness.work_contract import normalize
 from test_managed_scheduling import node
 
@@ -82,6 +82,20 @@ class ToolingContractCLITests(unittest.TestCase):
                     target = str(private / ".." / "source" / "forbidden")
                     self.assertEqual(dispatch([command, "--root", str(source), "--output", target, *args]), 2)
                 self.assertEqual(dispatch(["apply", "--root", str(source), "--output", str(home / "config.toml"), "--apply"]), 2)
+                if os.name == "nt":
+                    from test_path_identity import short_path
+                    for restricted in (home, source):
+                        extended = Path("\\\\?\\" + str(restricted.resolve()))
+                        for alias in (short_path(restricted), extended):
+                            for command, args in (("apply", ["--apply"]), ("snapshot", [])):
+                                self.assertEqual(dispatch([command, "--root", str(source.resolve()), "--output",
+                                    str(alias / "config.toml"), *args]), 2)
+                            with self.assertRaises(HarnessError):
+                                _private_target(alias, source, directory=True)
+                        (restricted / "child").mkdir()
+                        with self.assertRaises(HarnessError):
+                            _private_target(restricted / "child" / "config.toml", extended)
+                        self.assertFalse((restricted / "config.toml").exists())
                 target = private / "tools.toml"
                 self.assertEqual(dispatch(["apply", "--root", str(source), "--output", str(target), "--apply"]), 0)
                 self.assertEqual(tomllib.loads(target.read_text()), {"mcp_servers": {}})

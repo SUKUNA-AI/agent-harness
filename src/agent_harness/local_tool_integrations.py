@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -37,14 +38,16 @@ SERENA_READ_TOOLS = ("find_symbol", "find_referencing_symbols", "get_symbols_ove
 CONTEXT7_READ_TOOLS = ("resolve-library-id", "query-docs")
 
 
-def installed_tool_digest(executable):
+def installed_tool_digest(executable, *, node=None):
     """Fingerprint the launcher and installed code, excluding mutable bytecode.
 
     Isolated venv packages hold the implementation and native parser libraries;
     hashing only a console-script launcher would miss their in-place changes.
     File contents are never persisted, only a bounded aggregate identity.
     """
-    binary = Path(shutil.which(executable) or executable)
+    binary = Path(executable)
+    if not binary.is_absolute():
+        binary = Path(shutil.which(executable) or executable)
     binary = binary.resolve(strict=True)
     prefix = binary.parent.parent if binary.parent.name in {"bin", "Scripts"} else binary.parent
     roots = [*prefix.glob("lib/python*/site-packages"), prefix / "Lib/site-packages"]
@@ -59,8 +62,8 @@ def installed_tool_digest(executable):
         interpreter = Path(os.fsdecode(first[2:].split()[0]))
         if interpreter.is_file():
             paths.append(interpreter.resolve(strict=True))
-    if node_modules is not None:
-        node = shutil.which("node")
+    if node_modules is not None or node is not None:
+        node = node or shutil.which("node")
         if node is None:
             raise HarnessError("NODE_NOT_AVAILABLE")
         paths.append(Path(node).resolve(strict=True))
@@ -105,6 +108,11 @@ def _private_env(directory):
         target = directory / name
         _mkdir(target)
         env[key] = str(target)
+    # Windows Path.home()/Node state do not use HOME consistently. Keep all
+    # platform-specific homes/temp directories inside this same private cache.
+    env.update(USERPROFILE=env["HOME"], APPDATA=env["XDG_CONFIG_HOME"],
+               LOCALAPPDATA=env["XDG_DATA_HOME"], TEMP=env["TMPDIR"], TMP=env["TMPDIR"],
+               PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
     return env
 
 
@@ -155,7 +163,72 @@ def _validate_serena_project(project):
             raise HarnessError("SERENA_PROJECT_POLICY_FORBIDDEN: workspace folders")
 
 
-def prepare_serena(root, cache, *, executable="serena", timeout=15, expected_implementation=None):
+def _python_lsp_binding(command):
+    """Explicit no-shell command; bind Node, entrypoint and installed package."""
+    if command is None:
+        return None
+    if (not isinstance(command, list) or not 1 <= len(command) <= 4
+            or any(not isinstance(item, str) or not item or "\0" in item for item in command)):
+        raise HarnessError("Python LSP requires an explicit bounded argv")
+    files = []
+    for item in command:
+        path = Path(item)
+        if not path.is_absolute() or path.suffix.lower() in {".cmd", ".bat"}:
+            raise HarnessError("Python LSP requires absolute executable/script paths, not shell wrappers")
+        raw = read_regular_file(path, max_bytes=128 * 1024 * 1024)
+        files.append({"path": str(path.resolve(strict=True)), "sha256": hashlib.sha256(raw).hexdigest()})
+    return {"argv": [item["path"] for item in files], "files": files,
+            "implementation_digest": installed_tool_digest(files[-1]["path"])}
+
+
+def _seed_python_project(root, project, *, python_lsp=None):
+    """Bind an explicitly selected Python backend in owned private metadata.
+
+    Serena may persist an empty auto-detected language list. Never read or
+    write the source .serena directory, replace another language selection,
+    or let a local override silently disable the requested backend.
+    """
+    if python_lsp is None:
+        return
+    from .strict_yaml import load
+    _validate_serena_project(project)
+    local = project / "project.local.yml"
+    if local.exists():
+        overrides = load(local)
+        if isinstance(overrides, dict) and "language_servers" in overrides and overrides["language_servers"] != ["python"]:
+            raise HarnessError("SERENA_PYTHON_LSP_LOCAL_OVERRIDE")
+    path = project / "project.yml"
+    raw = read_regular_file(path, max_bytes=65536, missing_ok=True)
+    value = load(path) if raw is not None else {"project_name": root.name}
+    languages = value.get("language_servers")
+    if languages not in (None, []):
+        if not isinstance(languages, list) or "python" not in languages:
+            raise HarnessError("SERENA_PYTHON_LSP_NOT_SELECTED: use a fresh private cache")
+        return
+    value["language_servers"] = ["python"]
+    if raw is not None:
+        backup = project / ("project.yml.before-python-" + hashlib.sha256(raw).hexdigest()[:16])
+        if backup.exists():
+            if read_regular_file(backup) != raw:
+                raise HarnessError("SERENA_PROJECT_BACKUP_DRIFT")
+        else:
+            atomic_write(backup, raw, exclusive=True)
+        if read_regular_file(path, max_bytes=65536) != raw:
+            raise HarnessError("SERENA_PROJECT_CHANGED_DURING_BINDING")
+    atomic_write(path, (json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"),
+                 exclusive=raw is None)
+
+
+def _serena_digest(binary, python_lsp):
+    server = installed_tool_digest(binary)
+    if python_lsp is None:
+        return server
+    return hashlib.sha256(json.dumps({"server": server, "python_lsp": python_lsp},
+        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def prepare_serena(root, cache, *, executable="serena", timeout=15, expected_implementation=None,
+                   python_lsp=None):
     """Return original Serena argv/env with classic tools and private indexes.
 
     Version2 defaults to a Python REPL; managed profiles must explicitly request
@@ -166,7 +239,8 @@ def prepare_serena(root, cache, *, executable="serena", timeout=15, expected_imp
     binary = shutil.which(executable)
     if binary is None:
         raise HarnessError("SERENA_NOT_AVAILABLE")
-    implementation = installed_tool_digest(binary)
+    lsp = _python_lsp_binding(python_lsp)
+    implementation = _serena_digest(binary, lsp)
     if expected_implementation is not None and implementation != expected_implementation:
         raise HarnessError("SERENA_IMPLEMENTATION_DRIFT: installed tool code changed")
     env = _private_env(cache)
@@ -184,13 +258,16 @@ def prepare_serena(root, cache, *, executable="serena", timeout=15, expected_imp
     project = cache / "project-data"
     _mkdir(project)  # Existing private location wins over project-local fallback.
     _validate_serena_project(project)
+    _seed_python_project(root, project, python_lsp=lsp)
     policy = {"agent_interface": "tools", "fixed_tools": list(SERENA_READ_TOOLS),
               "project_serena_folder_location": str(project), "projects": [],
               "trusted_project_path_patterns": [], "language_backend": "LSP", "ls_specific_settings": {}}
     # Use the installed pinned Python language server, rather than a per-worker
     # uvx download. Other languages require their own separately qualified LSP.
     python_lsp = Path(binary).parent / "pyright-langserver"
-    if python_lsp.is_file():
+    if lsp is not None:
+        policy["ls_specific_settings"] = {"python": {"ls_base_cmd": lsp["argv"]}}
+    elif python_lsp.is_file():
         policy["ls_specific_settings"] = {"python": {"ls_base_cmd": [str(python_lsp)]}}
     raw = (json.dumps(policy, sort_keys=True) + "\n").encode()
     _published_policy(Path(env["SERENA_HOME"]) / "serena_config.yml", policy, root)
@@ -212,33 +289,51 @@ def prepare_serena(root, cache, *, executable="serena", timeout=15, expected_imp
             "implementation_digest": implementation}
 
 
-def serena_stdio_argv(root, cache, *, executable="serena"):
+def serena_stdio_argv(root, cache, *, executable="serena", python_lsp=None):
     binary = shutil.which(executable)
     command = [sys.executable, "-I", str(Path(__file__).resolve()), "serena-stdio", "--executable", str(Path(binary).resolve()) if binary else executable,
                "--project", str(root), "--cache-root", str(cache)]
     if binary is not None:
-        command.extend(["--implementation-digest", installed_tool_digest(binary)])
+        command.extend(["--implementation-digest", _serena_digest(binary, _python_lsp_binding(python_lsp))])
+    if python_lsp is not None:
+        command.extend(["--python-lsp", json.dumps(python_lsp, separators=(",", ":"))])
     return command
+
+
+def _context7_binding(executable):
+    # For explicit JS entrypoints Node executes the script. A PATH/PATHEXT
+    # search could instead select server.mjs.exe or reject a non-executable file.
+    extensions = {".js", ".mjs", ".cjs"}
+    path = Path(executable)
+    if path.is_absolute() and path.suffix.lower() in extensions:
+        native = path if path.is_file() else None
+    else:
+        native = shutil.which(executable)
+    if native is None:
+        return None
+    binary = Path(native).resolve(strict=True)
+    command = [str(binary)]
+    node = None
+    if binary.suffix.lower() in extensions:
+        node = shutil.which("node")
+        if node is None:
+            raise HarnessError("NODE_NOT_AVAILABLE")
+        node = str(Path(node).resolve(strict=True))
+        command.insert(0, node)
+    return command, installed_tool_digest(binary, node=node)
 
 
 def prepare_context7(root, cache, *, executable="context7-mcp", timeout=15, expected_implementation=None):
     """Original anonymous stdio server with no ambient Node hooks or auth."""
     timeout = _timeout(timeout)
     root, cache = _outside(root, cache)
-    native = shutil.which(executable)
-    if native is None:
+    binding = _context7_binding(executable)
+    if binding is None:
         raise HarnessError("CONTEXT7_NOT_AVAILABLE")
-    binary = Path(native).resolve(strict=True)
-    implementation = installed_tool_digest(str(binary))
+    command, implementation = binding
     if expected_implementation is not None and implementation != expected_implementation:
         raise HarnessError("CONTEXT7_IMPLEMENTATION_DRIFT")
     env = _private_env(cache)
-    command = [str(binary)]
-    if binary.suffix in {".js", ".mjs", ".cjs"}:
-        node = shutil.which("node")
-        if node is None:
-            raise HarnessError("NODE_NOT_AVAILABLE")
-        command = [str(Path(node).resolve(strict=True)), str(binary)]
     version = _contained_capture([*command, "--version"], cwd=str(root), env=env, timeout=timeout)
     text = version.stdout.decode("utf-8", errors="replace").strip()
     if version.returncode or re.search(r"\b4\.6\.0\b", text) is None:
@@ -251,11 +346,11 @@ def prepare_context7(root, cache, *, executable="context7-mcp", timeout=15, expe
 
 
 def context7_stdio_argv(root, cache, *, executable="context7-mcp"):
-    native = shutil.which(executable)
+    binding = _context7_binding(executable)
     command = [sys.executable, "-I", str(Path(__file__).resolve()), "context7-stdio", "--executable",
-               str(Path(native).resolve()) if native else executable, "--project", str(root), "--cache-root", str(cache)]
-    if native is not None:
-        command.extend(["--implementation-digest", installed_tool_digest(native)])
+               binding[0][-1] if binding else executable, "--project", str(root), "--cache-root", str(cache)]
+    if binding is not None:
+        command.extend(["--implementation-digest", binding[1]])
     return command
 
 
@@ -346,7 +441,8 @@ def graphify_build(source, output, *, executable="graphify", timeout=120, failur
         found = next((path for path in candidates if path.is_file()), None)
         if found is None:
             raise HarnessError("Graphify did not produce its qualified local extraction artifact")
-        raw = read_regular_file(found, max_bytes=16 * 1024 * 1024)
+        from .tooling_provenance import MAX_INDEX_BYTES
+        raw = read_regular_file(found, max_bytes=MAX_INDEX_BYTES)
         graph = json.loads(raw)
         if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list) or not isinstance(graph.get("edges", graph.get("links")), list):
             raise HarnessError("Invalid Graphify extraction structure")
@@ -393,6 +489,8 @@ def main(argv=None):
         command.add_argument("--project", required=True)
         command.add_argument("--cache-root", required=True)
         command.add_argument("--implementation-digest")
+        if operation == "serena-stdio":
+            command.add_argument("--python-lsp", help="JSON argv: explicit installed executable and optional script; no shell")
     for name in ("graphify-build", "graphify-version"):
         command = commands.add_parser(name)
         command.add_argument("--executable", default="graphify")
@@ -404,9 +502,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.operation in {"serena-stdio", "context7-stdio"}:
         prepare = prepare_serena if args.operation == "serena-stdio" else prepare_context7
+        extra = {"python_lsp": json.loads(args.python_lsp)} if args.operation == "serena-stdio" and args.python_lsp else {}
         invocation = prepare(args.project, args.cache_root, executable=args.executable,
-                             expected_implementation=args.implementation_digest)
+                             expected_implementation=args.implementation_digest, **extra)
         os.chdir(invocation["cwd"])
+        if os.name == "nt":
+            # Windows execve can split an executable path containing spaces
+            # (notably Program Files/Node). Pass a real argv to CreateProcess;
+            # the parent containment Job still owns this child and its tree.
+            return subprocess.run(invocation["argv"], env=invocation["environment"],
+                stdin=sys.stdin.buffer, stdout=sys.stdout.buffer, stderr=sys.stderr.buffer,
+                creationflags=subprocess.CREATE_NO_WINDOW).returncode
         os.execve(invocation["argv"][0], invocation["argv"], invocation["environment"])
     elif args.operation == "graphify-build":
         graphify_build(args.source, args.output, executable=args.executable, timeout=args.timeout,

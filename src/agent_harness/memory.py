@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -50,6 +51,7 @@ SHORT_SCHEMA = object_schema({"schema_version": {"const": 1}, "id": IDENTIFIER,
     "session_id": {"type": ["string", "null"], "maxLength": 128},
     "attempts_used": {"type": "integer", "minimum": 0},
     "tokens_reported": {"type": ["integer", "null"], "minimum": 0},
+    "observation_generation": {"type": "integer", "minimum": 1},
     "updated_at": {"type": "string", "format": "date-time"}, "provenance": PROVENANCE_SCHEMA,
     "evidence_refs": {"type": "array", "maxItems": 128, "items": EVIDENCE_REF_SCHEMA},
     "goal_generation": {"type": "integer", "minimum": 1}, "goal_origin": SHORT,
@@ -126,7 +128,16 @@ class Memory:
         # of an authoritative checkpoint write. Use the existing writer-lock
         # timeout, as other native store writers do.
         with observer_lock(self.root / ".lock", purpose="memory write"):
-            dump(target / (value["id"] + ".yaml"), value, schema, exclusive=not mutable)
+            path = safe_private(target / (value["id"] + ".yaml"))
+            if directory == "short_term" and value.get("goal_origin") == "automatic" and path.exists():
+                from .strict_yaml import load
+                previous = load(path, schema)
+                if (previous.get("goal_origin") != "automatic" or previous["id"] != value["id"]
+                        or previous["repository_identity"] != self.repository_identity):
+                    raise HarnessError("AUTOMATIC_CHECKPOINT_CONFLICT")
+                if previous.get("observation_generation", 0) >= value["observation_generation"]:
+                    return previous
+            dump(path, value, schema, exclusive=not mutable)
             if directory == "short_term":
                 try:
                     CheckpointIndex(self.root, self.repository_identity, limits=self.checkpoint_limits).update(value)
@@ -240,7 +251,6 @@ class Memory:
                 # Atomic output through safe same-directory temporary replacement.
                 target = safe_private(knowledge / (document + ".md"))
                 temp = target.with_name(target.name + ".tmp-" + uuid.uuid4().hex)
-                import os
                 try:
                     with temp.open("x", encoding="utf-8", newline="\n") as stream:
                         stream.write(text + "\n"); stream.flush(); os.fsync(stream.fileno())
@@ -252,6 +262,45 @@ class Memory:
             return rebuild()
         with lock(self.root / ".lock", purpose="memory index rebuild"):
             return rebuild()
+
+    def bootstrap(self, query, current, *, max_bytes=4096):
+        """For bounded startup, avoid decoding assertions that cannot be used.
+
+        Deterministic facts require the usual dependency and supersession checks
+        across all kinds. Explicit recall and operation replay always use those
+        checks, too. Otherwise count withheld *candidates*, never verified rows.
+        """
+        self._require()
+        if (current.get("binding_kind") != "bounded_context"
+                or current.get("repository_identity") != self.repository_identity
+                or safe_private(self.root / "facts").exists()):
+            return self.recall(query, current, top_k=3, max_bytes=max_bytes, optional=True)
+        started = time.monotonic()
+        limits = self.scan_limits
+        diagnostics, metrics = [], []
+        count = examined = 0
+        for kind in ("episodes", "semantic"):
+            directory = safe_private(self.root / kind)
+            withheld = 0
+            if directory.exists():
+                with os.scandir(directory) as entries:
+                    while (examined < limits["max_inventory_entries"] and count < limits["max_records"]
+                           and (time.monotonic() - started) * 1000 < limits["deadline_ms"]):
+                        entry = next(entries, None)
+                        if entry is None:
+                            break
+                        examined += 1
+                        if entry.name.endswith(".yaml"):
+                            withheld += 1
+                            count += 1
+                    else:
+                        diagnostics.append({"kind": kind, "reason": "scan_bound", "complete": False})
+            metrics.append({"kind": kind, "complete": False, "records_examined": 0, "bytes_read": 0,
+                            "withheld_candidates": withheld, "verification": "UNKNOWN"})
+        return {"schema_version": 2, "repository_identity": self.repository_identity, "trust_policy": "check-completion-v1",
+                "verified_facts": [], "current_observations": [], "historical_hypothesis": [], "historical_hypotheses": [],
+                "stale_items": [], "stale_memory_prevented": count, "omitted_stale_items": count, "top_k": 3,
+                "diagnostics": diagnostics, "diagnostics_omitted": 0, "omitted_records": 0, "scan_metrics": metrics}
 
     def recall(self, query, current, *, top_k=3, max_bytes=8192, optional=False):
         self._require()

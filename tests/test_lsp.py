@@ -156,8 +156,21 @@ class LSPTests(unittest.TestCase):
     def test_navigation_real_protocol_configuration_links_and_unicode(self):
         symbols = self.query()
         self.assertEqual("target", symbols["items"][0]["name"])
-        result = self.query("definition")
+        # Capture the server's creation identity while it is still running.
+        # Windows can reuse its PID before the references session finishes.
+        ready = lsp.Session.ready
+        identities = []
+        def observe(session, uri):
+            value = ready(session, uri)
+            pid = json.loads(self.receipt.read_text())["pid"]
+            identities.append(process_identity(pid))
+            return value
+        with patch.object(lsp.Session, "ready", observe):
+            result = self.query("definition")
         observed = json.loads(self.receipt.read_text())
+        identity, = identities
+        self.assertIsNotNone(identity)
+        self.assertEqual(observed["pid"], identity["pid"])
         prefix = self.a.decode().split("target")[0]
         self.assertEqual(len(prefix.encode("utf-16-le")) // 2, observed["position"]["character"])
         self.assertEqual(len(prefix) + 1, result["items"][0]["range"]["start"]["column"])
@@ -165,7 +178,7 @@ class LSPTests(unittest.TestCase):
         self.assertEqual(4, references["total_items"])
         self.assertEqual(1, references["outside_workspace_omitted"])
         self.assertEqual({"a.py", "b.py"}, {item["path"] for item in references["items"]})
-        self.assertFalse(identity_alive(process_identity(observed["pid"])))
+        self.assertFalse(identity_alive(identity), identity)
 
     def test_complete_rename_preview_saved_outside_then_applied(self):
         output = self.base / "plan.json"

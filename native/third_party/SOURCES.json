@@ -2,6 +2,23 @@
   "reason": "Notices missing from the published crate archives; pins from .cargo_vcs_info.json",
   "sources": [
     {
+      "repo": "mlua-rs/mlua",
+      "ref": "cbd45a79ffdcf424314eaf43b51dcb6807ef5297",
+      "label": "mlua-sys-0.14.0",
+      "path": "native/third_party/mlua-sys-0.14.0/LICENSE",
+      "url": "https://github.com/mlua-rs/mlua/blob/cbd45a79ffdcf424314eaf43b51dcb6807ef5297/LICENSE",
+      "blob": "66f2fa32dff88afeceb8d5f9e3093f6b9b604f98"
+    },
+    {
+      "repo": "mlua-rs/lua-src-rs",
+      "ref": "b4d4c5d41c369595583fbf755c4aa30f4aad58aa",
+      "label": "lua-src-551.1.1",
+      "path": "native/third_party/lua-src-551.1.1/LUA-LICENSE",
+      "url": "https://github.com/mlua-rs/lua-src-rs/blob/b4d4c5d41c369595583fbf755c4aa30f4aad58aa/lua-5.4.9/lua.h",
+      "blob": "211b97cff5ee00c0adacf73b3cfe8a3a3a4ca5b9",
+      "extract": "Lua 5.4.9 license block from lua.h, without C comment delimiters"
+    },
+    {
       "repo": "tree-sitter/tree-sitter",
       "ref": "da6fe9beb4f7f67beb75914ca8e0d48ae48d6406",
       "label": "tree-sitter-0.25.10",

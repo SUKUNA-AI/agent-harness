@@ -1,3 +1,8 @@
 recursive-include schemas *.json
 include src/agent_harness/_vendor/pyyaml-manifest.json
 include src/agent_harness/_vendor/yaml/LICENSE
+prune tests
+prune native/tests
+prune native/examples
+prune .github
+global-exclude test_*.py *_test.py

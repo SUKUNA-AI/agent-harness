@@ -1,8 +1,6 @@
 # Конфигурация Codex и контракт установщика
 
-Справочник текущих исходников после **1.7.0**, актуальность core reference
-**2026-11-09**, tooling — **2026-11-17**. Опубликованный ZIP 1.7.0 закреплён
-собственным manifest; [Unreleased notes](RELEASE_NOTES_NEXT.md) описывают отличия. Изменения harness
+Справочник исходников **1.8.0**. [Изменения](RELEASE_NOTES_NEXT.md) перечислены отдельно. Изменения harness
 определяет [installation.py](../src/agent_harness/installation.py), инвентаризацию
 источников — [diagnostics.py](../src/agent_harness/diagnostics.py).
 Синтаксис и runtime-приоритеты клиента сверяются с
@@ -101,11 +99,11 @@ worktree — правила координации; они не являются
 
 ## Отдельные параметры work supervisor
 
-`work` сохраняет установленный model/provider и reasoning координатора.
-Managed nodes задают effort только конкретному `exec/resume`: исполнители
-`medium/high`, reviewer `high/ultra`; default зависит от risk. Structured
-planner использует `high`, mandatory plan/final reviewers — максимальный
-risk frozen plan (`high` → `ultra`). Подробнее — [Dynamic agents](DYNAMIC_AGENTS_RU.md).
+`mode` хранит выбор отдельно от конфигурации Codex. Для новых запусков
+действует `balanced`, если нет явного выбора проекта или пользователя.
+Профиль определяет модель и усилие для каждого `exec/resume`. В уже открытом
+чате установки остаются прежними. См. [роли](CLI_REFERENCE_RU.md#профиль-модели)
+и [планировщик](DYNAMIC_AGENTS_RU.md).
 При разрешённой edit
 phase adapter выбирает per-invocation workspace-write; explicit installed
 read-only сохраняется. Managed workers получают локальное отключение native

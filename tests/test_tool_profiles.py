@@ -90,13 +90,18 @@ class ToolProfileTests(unittest.TestCase):
     def test_native_renderers_bind_root_and_live_readiness_without_global_writes(self):
         before = sorted(self.root.rglob("*"))
         codex = render_codex(self.profile(), self.source, cache_root=self.root / "cache")
-        self.assertEqual(codex["mcp_servers"]["fixture"]["cwd"], str(self.source))
+        # Keep the native TEMP spelling on input. Renderers must expand any
+        # Windows 8.3 alias to the exact canonical worktree in each backend.
+        expected = str(self.source.resolve(strict=True))
+        self.assertEqual(codex["mcp_servers"]["fixture"]["cwd"], expected)
+        self.assertEqual(codex["mcp_servers"]["fixture"]["args"][-1], expected)
         self.assertEqual(codex["mcp_servers"]["fixture"]["startup_readiness"], "connection")
         opencode = render_opencode(self.profile(), self.source, role="reviewer")
         server = opencode["mcp"]["servers"]["fixture"]
         self.assertFalse(server["pool"])
         self.assertFalse(server["codemode"])
-        self.assertEqual(server["cwd"], str(self.source))
+        self.assertEqual(server["cwd"], expected)
+        self.assertEqual(server["command"][-1], expected)
         rules = opencode["agents"]["harness-leaf"]["permissions"]
         self.assertIn({"action": "subagent", "resource": "*", "effect": "deny"}, rules)
         self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, rules)
@@ -107,7 +112,7 @@ class ToolProfileTests(unittest.TestCase):
     def test_render_nested_uncreated_cache_is_pure_and_root_isolated(self):
         cache = self.root / "private" / "tools" / "node"
         first = resolved_servers(self.profile(), self.source, cache_root=cache)
-        self.assertEqual(first[0]["cwd"], str(self.source))
+        self.assertEqual(first[0]["cwd"], str(self.source.resolve(strict=True)))
         self.assertFalse(cache.exists())
         serena = load_profile("coding")
         original = resolved_servers(serena, self.source, cache_root=cache)[0]["environment"]["SERENA_HOME"]
@@ -152,8 +157,9 @@ class ToolProfileTests(unittest.TestCase):
             first, second = list(pool.map(worker, (self.source, other)))
         self.assertNotEqual(first[0]["pid"], second[0]["pid"])
         for result, source, value in ((first, self.source, "A"), (second, other, "B")):
-            self.assertEqual(result[0]["cwd"], str(source))
-            self.assertEqual(result[0]["project"], str(source))
+            expected = str(source.resolve(strict=True))
+            self.assertEqual(result[0]["cwd"], expected)
+            self.assertEqual(result[0]["project"], expected)
             self.assertIn("return '" + value + "'", result[0]["content"])
             self.assertEqual(result[1][-1]["event"], "process.stopped")
         self.assertNotIn("return 'B'", first[0]["content"])

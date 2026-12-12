@@ -14,7 +14,9 @@ Package: `{{PACKAGE_ROOT}}`; pointer: `{{MACHINE_POINTER}}`. Bootstrap уже д
 | Код, C++/CUDA/измерения, документы, обучение | delivery, performance, document, learning |
 | Внешние действия; статус/остановка/продолжение | operations; recovery |
 
-Прямой задаче достаточно обычной проверки. Для managed run root вызывает
+Для каждой задачи проведи саморевью. При любых изменениях кода дополнительно
+получи независимое ревью текущей версии. Для выбора профиля проекта по явному
+запросу используй `harness-mode`. Для managed run root вызывает
 `python "{{PACKAGE_ROOT}}/tools/harness.py" init --run-dir <private-run> --contract <file>`.
 Команды и обязательные флаги смотри в `{{PACKAGE_ROOT}}/docs/CLI_REFERENCE_RU.md` или
 нужном `--help`; recovery и форматы — `{{PACKAGE_ROOT}}/docs/OPERATIONS.md`.

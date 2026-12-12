@@ -37,7 +37,7 @@ def classify(value):
         category = "unknown_outcome"
     elif status in {"cancelled", "timed_out", "timeout", "budget_exhausted"}:
         category = "timeout" if status != "cancelled" else "cancelled"
-    elif status == "missing_dependency" or re.search(r"not found|missing.*(?:tool|dependency)|no space left|disk full", text, re.I):
+    elif status == "missing_dependency" or re.search(r"invalid_json_schema|invalid schema for response_format|not found|missing.*(?:tool|dependency)|no space left|disk full", text, re.I):
         category = "environment"
     elif re.search(r"permission denied|access.*denied|approval|sandbox.*(?:denied|refus)", text, re.I):
         category = "permission"
@@ -51,8 +51,13 @@ def classify(value):
         category = "code_defect"
     else:
         category = "test_failure" if status in {"failed", "rejected"} else "unknown_outcome"
-    normalized = re.sub(r"\b[0-9a-f]{32,64}\b|\b\d+(?:\.\d+)?\b", "#", text)[:4096]
-    return {"category": category, "signature": digest([category, normalized]),
+    # Keep assertion values, check identity and complete evidence hashes. The
+    # run/attempt directory and wall-clock measurements are transport metadata.
+    evidence = {k: value[k] for k in ("check_id", "exit_code", "expected_exit", "assertion_errors")
+                if k in value}
+    logs = [(str(row.get("path", "")).replace("\\", "/").rsplit("/", 1)[-1], row["sha256"])
+            for row in value.get("artifacts", ()) if isinstance(row, dict) and row.get("sha256")]
+    return {"category": category, "signature": digest([category, status, text, evidence, sorted(logs)]),
             "repairable": category in {"test_failure", "code_defect", "stale_evidence"},
             "detail": text[:2048]}
 
@@ -66,11 +71,10 @@ def repair_decision(history, failure, snapshot_id, *, attempts, max_attempts):
                 "reason": failure["category"]}
     if attempts >= max_attempts:
         return {"action": "stop", "status": "FAILED_TERMINAL", "reason": "model attempt budget exhausted"}
-    repeated = 0
-    for old in reversed(history):
-        if old.get("signature") != failure["signature"] or old.get("snapshot_id") != snapshot_id:
-            break
-        repeated += 1
-    if repeated >= 1:
+    # A replay of this same attempt is not evidence of a second failure.
+    previous = history[-1] if history else {}
+    if (previous.get("attempt", attempts - 1) == attempts - 1
+            and previous.get("signature") == failure["signature"]
+            and previous.get("snapshot_id") == snapshot_id):
         return {"action": "stop", "status": "NO_PROGRESS", "reason": "identical failure and unchanged source in consecutive attempts"}
     return {"action": "repair", "status": "REPAIRING", "reason": "targeted diagnosis using fresh failure evidence"}

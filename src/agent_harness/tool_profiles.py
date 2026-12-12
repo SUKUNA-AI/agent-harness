@@ -227,7 +227,14 @@ def resolved_servers(profile, root, *, cache_root=None):
                     executable = command[0]
                 else:
                     raise HarnessError("Serena requires the managed worktree-bound launcher")
-                expected = local.serena_stdio_argv(root, Path(cache) / "serena", executable=executable)
+                python_lsp = None
+                if prepared and "--python-lsp" in command:
+                    try:
+                        python_lsp = json.loads(command[command.index("--python-lsp") + 1])
+                    except (ValueError, IndexError) as error:
+                        raise HarnessError("Invalid managed Serena Python LSP binding") from error
+                expected = local.serena_stdio_argv(root, Path(cache) / "serena", executable=executable,
+                                                  python_lsp=python_lsp)
                 server["environment"]["SERENA_HOME"] = str(Path(cache) / "serena" / "serena-home")
             else:
                 if prepared:

@@ -1,16 +1,17 @@
 # Необязательный локальный MCP: статус запусков
 
-Контракт релиза **1.7.0**, базовый интерфейс сверён **2026-11-09** по
+Контракт **1.8.0** описан в
 [mcp_server.py](../src/agent_harness/mcp_server.py) и
 [SDK smoke](../tools/check_mcp.py). Это read-only stdio server для **одного явно
 выбранного private run store**. Основные install, snapshots, RepoMap и code/LSP
 команды не требуют этого MCP. Сам server не вызывает модель/LLM API и не требует
 аккаунта, сети, БД или постоянно работающего daemon.
 
-Текущий MCP reader ожидает совместимые runs с `state.json`. Новое `work`
-состояние `state.yaml` напрямую этим интерфейсом не обслуживается; используйте
-`work status/report` для supervisor. Read-only MCP не продолжает модель,
-не запускает checks и не подтверждает freshness по recorded status.
+Для просмотра запусков нужен `state.json`. Команда `usage` также читает
+счётчики `state.yaml` при совпадении идентификатора с именем каталога.
+Для произвольно названных каталогов управляющего процесса используйте
+`usage --run-dir DIR` и `work status --run-dir DIR`. Сервер не запускает
+модели и проверки, актуальность приёмки нужно проверить отдельно.
 
 ## Установка optional extra
 
@@ -76,7 +77,7 @@ store. Для TOML на Windows удобно использовать literal st
 [mcp_servers.harness_runs]
 command = '<absolute-path-to-venv-python>'
 args = ['-I', '-B', '-m', 'agent_harness.mcp_server', '--store', '<absolute-private-run-store>']
-enabled_tools = ['list_runs', 'run_status']
+enabled_tools = ['list_runs', 'run_status', 'run_next', 'impact_summary', 'usage']
 ```
 
 Placeholders заменяются реальными локальными путями до подключения. Server не
@@ -84,17 +85,20 @@ Placeholders заменяются реальными локальными пут
 После изменения client config откройте новую сессию и проверьте фактический
 список tools и первый read-only запрос. Сам TOML даёт configured, а не verified.
 
-## Два доступных инструмента
+## Пять инструментов чтения
 
 | Tool | Параметры | Результат |
 |---|---|---|
 | `list_runs` | `limit=20`, `offset=0`; limit от 1 до 50 | Ограниченная страница записанных run metadata |
 | `run_status` | `run_id` | Записанный status, current attempt, checks, owners и checkpoints |
+| `run_next` | `run_id` | Следующее действие с учётом статуса, владельцев и проверок |
+| `impact_summary` | `run_id` | Число добавленных, удалённых и изменённых файлов по двум снимкам |
+| `usage` | `run_id` | Записанные вызовы и токены. Полнота и стоимость неизвестны |
 
-Tools принимают ID, а не произвольные filesystem paths. Читаются только
-`state.json` и `attempts/<attempt>/checks/<check>/result.json` внутри выбранного
-store. Result строится по allowlist: IDs, enum statuses, timestamps, digests,
-ограниченные exit codes, checkpoints и owner lifecycle flags.
+Инструменты принимают идентификаторы. Сервер читает только метаданные внутри
+выбранного хранилища. Кроме состояния и результатов проверок, для подсчёта
+изменений используются `origin-baseline.json` и снимок `candidate.json` текущей
+попытки. При превышении лимита чтения ответ с подсчётом недоступен.
 
 Goal/prompts, contracts, cwd, native refs, команды, raw errors, stdout/stderr,
 тексты evidence, credentials и файлы deliverables не выдаются. Произвольные
@@ -148,8 +152,8 @@ Runtime smoke требует указанной venv:
 <venv-python> -I -B tools/check_mcp.py
 ```
 
-Smoke проверяет оба tools, valid/negative calls, отсутствие raw/private data и
-неизменность dummy store. Он не подключается к live Codex и пользовательским
+Проверка вызывает все пять инструментов, передаёт один недопустимый идентификатор
+и проверяет отсутствие закрытых данных в ответах и изменений в хранилище. Он не подключается к live Codex и пользовательским
 private runs. Отдельно подтвердите client discovery и фактический scope store.
 Для отключения удалите/отключите только добавленную MCP table штатным способом
 клиента и завершите соответствующий child process. Run store и install backups

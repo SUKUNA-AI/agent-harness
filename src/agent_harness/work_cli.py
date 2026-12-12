@@ -57,6 +57,12 @@ def _print(value, style):
 
 
 def _foreground(supervisor, callback):
+    from .native import session
+    with session():
+        return _run_with_signals(supervisor, callback)
+
+
+def _run_with_signals(supervisor, callback):
     if threading.current_thread() is not threading.main_thread():
         return callback()
     previous = {}
@@ -76,7 +82,7 @@ def _foreground(supervisor, callback):
             signal.signal(sig, handler)
 
 
-def dispatch(argv):
+def dispatch(argv, *, require_current=False):
     if argv and argv[0] in {"ledger", "memory", "format-bench", "benchmark", "migrate"}:
         if argv[0] == "migrate":
             from .state_migration import dispatch as migration
@@ -102,6 +108,8 @@ def dispatch(argv):
         if action in {"start", "resume"}:
             if action == "resume":
                 p.add_argument("--plan", help="Validated plan for a newly authorized mission generation")
+            from .model_profiles import PROFILES
+            p.add_argument("--model-profile", choices=tuple(PROFILES), help="Apply to future calls in this run")
             p.add_argument("--codex", help="Explicit executable or test adapter script; no shell interpolation")
         if action == "resume":
             p.add_argument("--repair-journal", action="store_true", help="Preserve and repair only an incomplete final journal append, then reconcile")
@@ -136,7 +144,17 @@ def dispatch(argv):
         state_dir = Path(args.state_dir).absolute() if args.state_dir else default_state_dir()
         if args.action == "start":
             run_dir = Path(args.run_dir).absolute() if args.run_dir else state_dir / "runs" / ("work-" + uuid.uuid4().hex)
-            supervisor = Supervisor.create(args.contract, run_dir=run_dir, cwd=args.cwd,
+            from .model_profiles import resolve
+            from .cache_gc import auto_clean
+            profile, origin = resolve(args.cwd, state_dir, args.model_profile)
+            if origin == "default":
+                from .work_contract import load_contract
+                contract = load_contract(args.contract)
+                if any(contract.get(k, {}).get("backend") == "opencode" for k in ("execution", "review_execution")):
+                    from .model_profiles import EXTERNAL
+                    profile = EXTERNAL
+            auto_clean(state_dir)
+            supervisor = Supervisor.create(args.contract, model_profile=profile, run_dir=run_dir, cwd=args.cwd,
                                            state_dir=state_dir, adapter=_adapter(args.codex),
                                            max_planning_rounds=args.max_planning_rounds)
             supervisor.plan_input = args.plan
@@ -150,7 +168,7 @@ def dispatch(argv):
                                     adapter=_adapter(args.codex) if hasattr(args, "codex") else None)
             if args.action == "resume":
                 supervisor.plan_input = args.plan
-                result = _foreground(supervisor, lambda: supervisor.resume(repair_journal=args.repair_journal, new_attempt=args.new_attempt,
+                result = _foreground(supervisor, lambda: supervisor.resume(model_profile=args.model_profile, repair_journal=args.repair_journal, new_attempt=args.new_attempt,
                                            native_disabled_proof=args.native_disabled_proof))
             elif args.action == "mission-update":
                 result = supervisor.update_mission(args.contract, reason=args.reason)
@@ -174,6 +192,8 @@ def dispatch(argv):
                 supervisor.load()
                 result = supervisor.status(verify=args.verify_evidence or args.action == "report")
         _print(result, args.format)
+        if require_current:
+            return int(result["status"] != "ACCEPTED" or result.get("evidence_current") is not True)
         if args.action in {"start", "resume"}:
             return int(result["status"] != "ACCEPTED" or result.get("evidence_current") is False)
         return 0

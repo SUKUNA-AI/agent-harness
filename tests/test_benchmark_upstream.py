@@ -21,7 +21,7 @@ from agent_harness.benchmark_importers import (capture_local_git_checkout,import
 from agent_harness.benchmark_upstream_evaluator import prepare_evaluation,evaluate_upstream,parse_upstream_result
 from agent_harness.benchmark_upstream_adapter import UpstreamBenchmarkAdapter,PortfolioBenchmarkAdapter
 from agent_harness.codex_execution import CodexAdapter
-from agent_harness.benchmark_corpora import export_own_corpus
+from benchmark_corpora import export_own_corpus
 from agent_harness.benchmark_bundles import TaskBundleBoundary
 from agent_harness.benchmark_runner import BenchmarkRunner,BudgetAuthorization
 

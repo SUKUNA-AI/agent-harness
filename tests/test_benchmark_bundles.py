@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agent_harness import evaluation, strict_yaml
 from agent_harness.benchmark_bundles import (BUNDLE, MATERIALIZED, LocalTaskBundleAdapter,
     TaskBundleBoundary, materialize_task_bundle, verify_materialized, evaluate_materialized, load_bundle, _hash)
-from agent_harness.benchmark_corpora import CORPUS, REVISION, export_own_corpus
+from benchmark_corpora import CORPUS, REVISION, export_own_corpus
 from agent_harness.benchmark_milestones import MilestoneObserver, EVENT
 from agent_harness.benchmark_bundles import ORACLE, GRADE_INPUT
 from agent_harness.benchmark_runner import BenchmarkRunner, BudgetAuthorization, production_status

@@ -208,7 +208,10 @@ def sanitized(value, *, diagnostic_path_roots=()):
             raise HarnessError("Possible credential in knowledge record")
         if any(secret in text for secret in secrets):
             raise HarnessError("Environment credential in knowledge record")
-        if re.search(r'(?i)(?:authorization|api[_-]?key|password|access[_-]?token)\s*[=:]\s*["\w-]', text):
+        # Expose a literal first-character set to the regex engine. Neither
+        # A nor P has extra Unicode IGNORECASE equivalents. Preserve Unicode
+        # folding for the tails (including dotless i, long s and Kelvin sign).
+        if re.search(r'(?:[aA](?i:uthorization|pi[_-]?key|ccess[_-]?token)|[pP](?i:assword))\s*[=:]\s*["\w-]', text):
             raise HarnessError("Credential-shaped data in knowledge record")
     roots = _diagnostic_roots(diagnostic_path_roots)
     remaining_paths = 64  # Total candidate/stat work across this bounded record.
@@ -231,11 +234,13 @@ def sanitized(value, *, diagnostic_path_roots=()):
     return value
 
 
-def repository_identity(root):
+def repository_identity(root, *, require_git=False):
     """Local identity includes canonical repository path; no cross-repo leakage."""
     from .core import _git
     root = _root(root)
     common = _git(root, "rev-parse", "--git-common-dir")
+    if require_git and not common:
+        raise HarnessError("Cannot determine Git project identity for the saved model profile")
     if common:
         location = Path(os.fsdecode(common).strip())
         root = (root / location).resolve() if not location.is_absolute() else location.resolve()
