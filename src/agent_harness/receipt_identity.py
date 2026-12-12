@@ -15,7 +15,6 @@ import types
 from . import __version__
 from .core import HarnessError, digest, now
 from .execution_ledger import HASH, IDENTIFIER, SHORT, object_schema
-from .file_io import read_regular_file
 
 NULL_ID = {"type": ["string", "null"], "maxLength": 128}
 NULL_HASH = {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"}
@@ -53,15 +52,16 @@ def _package_manifest(package_dir=None):
     if not names or len(names) > 512:
         raise HarnessError("HARNESS_BUILD_INVENTORY_BOUND")
     result, total = {}, 0
-    for path in sorted(names):
-        if any(part == "__pycache__" for part in path.parts):
-            continue
-        data = read_regular_file(path, max_bytes=2 * 1024 * 1024)
-        total += len(data)
+    from .native import hash_files
+    paths = [p for p in sorted(names) if "__pycache__" not in p.parts]
+    if sum(p.stat().st_size for p in paths) > 16 * 1024 * 1024:
+        raise HarnessError("HARNESS_BUILD_BYTE_BOUND")
+    for path, row in zip(paths, hash_files(paths, max_bytes=2 * 1024 * 1024), strict=True):
+        total += row["bytes"]
         if total > 16 * 1024 * 1024:
             raise HarnessError("HARNESS_BUILD_BYTE_BOUND")
         name = path.relative_to(root).as_posix() if path.is_relative_to(root) else "schemas/" + path.name
-        result[name] = hashlib.sha256(data).hexdigest()
+        result[name] = row["sha256"]
     return result
 
 

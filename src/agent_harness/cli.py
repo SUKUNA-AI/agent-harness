@@ -16,6 +16,26 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:2] == ["verify", "result"]:
+        from .work_cli import dispatch
+        return dispatch(["status", "--verify-evidence", *argv[2:]])
+    if argv and argv[0] in {"mode", "usage", "impact", "task", "recipe", "next", "inspect", "explain", "review", "replay", "diff", "clean"}:
+        from .core import HarnessError
+        try:
+            if argv[0] in {"mode", "usage"}:
+                from .model_profiles import dispatch
+            elif argv[0] == "impact":
+                from .repomap_queries import impact_dispatch
+                return impact_dispatch(argv[1:])
+            elif argv[0] in {"task", "recipe"}:
+                from .recipes import dispatch
+            else:
+                from .operations import dispatch
+            return dispatch(argv)
+        except (HarnessError, OSError, ValueError, TypeError) as error:
+            from .runner import redact
+            print(json.dumps({"error": redact(str(error))[:1024]}, ensure_ascii=False), file=sys.stderr)
+            return 2
     if argv and argv[0] == "tools":
         from .tooling_cli import dispatch
         return dispatch(argv[1:])
@@ -43,6 +63,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Native Codex harness: state and verification, never a second agent engine")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("mode", "usage", "task", "recipe", "impact", "next", "inspect", "explain", "review", "replay", "diff", "clean"):
+        commands.add_parser(command, help=f"Use {command} --help for options")
     commands.add_parser("tools", help="Optional tool profiles, native config and live diagnostics; use tools --help")
     commands.add_parser("work", help="Foreground execution supervisor; use work --help")
     commands.add_parser("repomap", help="Version-bound code/test navigation; use repomap --help")

@@ -154,7 +154,15 @@ def invoke(adapter, prompt, *, slot, **options):
     """Catch only a typed, adapter-proven local refusal; ambiguous exceptions escape."""
     try:
         verify_parts(prompt)
-        return adapter.run(prompt, **options)
+        result = adapter.run(prompt, **options)
+        if getattr(adapter, "harness_route", None):
+            from .model_profiles import observe
+            try:
+                observe(adapter, options, result)
+            except (OSError, ValueError, TypeError, HarnessError):
+                # Observation loss must never turn a completed edit into a retry.
+                result["profile_usage_missing"] = True
+        return result
     except NotDispatched as error:
         result = {"status": "failed", "error": str(error), "usage": None,
             "dispatch_state": "not_dispatched_proven", "process_tree_stopped": True,

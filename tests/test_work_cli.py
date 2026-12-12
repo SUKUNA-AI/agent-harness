@@ -28,7 +28,21 @@ class WorkCLITests(unittest.TestCase):
         self.assertEqual(FAKE.count(slow), 1)
         # This scenario cancels a live owned child. Natural completion after
         # three seconds races slower Windows CLI startup and cancellation IO.
-        self.fake.write_text(FAKE.replace(slow, "if mode=='slow':\n while True:time.sleep(0.05)"), encoding="utf-8")
+        discovery = """if 'app-server' in args:
+ for line in sys.stdin:
+  request=json.loads(line)
+  if 'id' not in request:continue
+  rows=[dict(id=name,model=name,hidden=False,isDefault=False,defaultReasoningEffort='high',
+             supportedReasoningEfforts=[dict(reasoningEffort=e) for e in ('low','medium','high','xhigh','max')])
+        for name in ('gpt-6.3-astra','gpt-6.2-sol')]
+  result={'data':rows,'nextCursor':None} if request['method']=='model/list' else {}
+  print(json.dumps(dict(id=request['id'],result=result)),flush=True)
+ raise SystemExit
+assert '--model' in args
+assert 'agents.enabled=false' in args
+"""
+        fake = FAKE.replace("--json --output-schema", "--json --output-schema --model").replace("prompt=args[-1]", discovery + "prompt=args[-1]")
+        self.fake.write_text(fake.replace(slow, "if mode=='slow':\n while True:time.sleep(0.05)"), encoding="utf-8")
         self.run_dir = self.root / "private" / "run"
         self.environment = {**os.environ, "CODEX_HOME": str(self.root / "codex-home")}
         self.tool = Path(__file__).resolve().parents[1] / "tools" / "harness.py"
@@ -57,14 +71,14 @@ class WorkCLITests(unittest.TestCase):
         watchdog = load(self.root / "task.yaml")["budgets"]["max_wall_seconds"]
         result = self.command("start", *args, watchdog=watchdog)
         self.assertEqual(result["status"], "ACCEPTED")
-        self.assertEqual(self.fake.with_suffix(".calls").read_text().splitlines(), ["exec", "resume"])
+        self.assertEqual(self.fake.with_suffix(".calls").read_text().splitlines(), ["exec", "resume", "exec"])
         status = self.command("status", "--summary", "--verify-evidence")
         self.assertTrue(status["evidence_current"])
         self.assertEqual(status["required_passed"], status["required_total"])
         self.assertEqual(self.command("watch", "--interval", "0.1", "--timeout", "2")["status"], "ACCEPTED")
         self.assertTrue(self.command("report")["evidence_current"])
         self.assertEqual(self.command("resume", "--codex", str(self.fake))["status"], "ACCEPTED")
-        self.assertEqual(len(self.fake.with_suffix(".calls").read_text().splitlines()), 2)
+        self.assertEqual(len(self.fake.with_suffix(".calls").read_text().splitlines()), 3)
 
     def test_cli_stop_cancels_live_owned_process_and_watch_reports_failure(self):
         process = subprocess.Popen(self.argv("start", *self.start_args("slow")), cwd=self.source,

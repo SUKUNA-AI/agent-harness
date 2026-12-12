@@ -42,6 +42,27 @@ INTERRUPTS = BLOCKED | {"CANCEL_REQUESTED", "CANCELLED", "TIMED_OUT", "UNKNOWN_O
 
 
 class Supervisor:
+    @property
+    def profiled(self):
+        from .model_profiles import active
+        return active(self) is not None
+
+    @property
+    def needs_review(self):
+        return ((self.contract["mode"] == "managed" and self.state["schema_version"] >= 2)
+                or (self.profiled and not self.contract["task"]["read_only"]))
+
+    def _profile_preflight(self, profile):
+        from .model_profiles import probe, routes
+        routes(profile)
+        if any(self.contract.get(key, {}).get("backend", "codex") != "codex" for key in ("execution", "review_execution")):
+            raise HarnessError("Codex profiles cannot mix external backends")
+        adapter = self._adapter()
+        capabilities = adapter.capabilities()
+        if not capabilities.get("model_flag") or not capabilities.get("resume_model_flag"):
+            raise HarnessError("Installed Codex cannot explicitly bind both exec and resume models")
+        probe(adapter, profile, self.state["source_cwd"])
+
     def __init__(self, run_dir, *, adapter=None, state_dir=None):
         self.path = canonical_directory(run_dir)
         from .plan_quality import RUNTIME_STATE_SCHEMA
@@ -83,8 +104,11 @@ class Supervisor:
             self._save(reason)
 
     @classmethod
-    def create(cls, contract_path, *, run_dir, cwd, adapter=None, state_dir=None, max_planning_rounds=None):
+    def create(cls, contract_path, *, run_dir, cwd, adapter=None, state_dir=None, max_planning_rounds=None, model_profile=None):
         contract = load_contract(contract_path)
+        if model_profile is not None:
+            from .model_profiles import routes
+            routes(model_profile)
         if max_planning_rounds is not None and (contract["schema_version"] != 2 or contract["mode"] != "managed"):
             raise HarnessError("Planning round policy requires a new managed contract v2 run")
         cwd = canonical_directory(cwd)
@@ -126,7 +150,7 @@ class Supervisor:
                 "agents": [], "plan_path": None, "integration_worktree": None,
                 "environment": {"harness_version": __version__, "platform": platform.platform(),
                                 "python": platform.python_version(), "codex_version": "unobserved",
-                                "model_profile": "inherited_installed_config"}}
+                                "model_profile": model_profile or "inherited_installed_config"}}
             if contract["schema_version"] == 2 and contract["mode"] == "managed":
                 material = plan_quality.prepare_upgrade(supervisor.state, contract,
                     contract_path="contract.yaml", max_rounds=max_planning_rounds)
@@ -264,8 +288,19 @@ class Supervisor:
                     "planned": sum(bool(actual.get(row["id"], {}).get("planned")) for row in optional), "total": len(optional)}}
         quality = plan_quality.quality_status(self)
         if self.contract["mode"] != "managed" or not self.state["plan_path"]:
+            coverage = []
+            if self.contract["mode"] == "native" and self.profiled and self.contract["schema_version"] == 2:
+                candidate = self.state["candidate_digest"]
+                passed = {c["id"]: digest({"check": c["id"], "candidate": candidate})
+                          for c in self.state["acceptance"] if candidate and c["status"] == "passed"
+                          and c["evidence_id"] == c["id"] + ":" + candidate}
+                for requirement in self.contract["mission"]["requirements"]:
+                    ids = requirement["acceptance_ids"]
+                    refs = [passed[key] for key in ids if key in passed]
+                    coverage.append(dict(id=requirement["id"], evidence_ids=refs,
+                                         status="accepted" if refs and len(refs) == len(ids) else "pending"))
             return {"complete": self.contract["mode"] != "managed", "nodes": [], "never_started": [],
-                "coverage_counts": counts([]), "plan_quality": quality,
+                "requirements": coverage, "coverage_counts": counts(coverage), "plan_quality": quality,
                 "mission_generation": self.contract.get("mission", {}).get("generation"), "plan_generation": None}
         from .scheduling import validate_plan
         plan = validate_plan(self.store.read(self.state["plan_path"], "agent-plan.tooling.v1.schema.json"), self.contract)
@@ -422,6 +457,7 @@ class Supervisor:
                 "Preserve unrelated user edits. Do not change Codex settings, model, provider, permissions or acceptance definitions. "
                 "Do not publish, send messages, access credentials, commit, switch branches, create sessions through MCP, or edit other worktrees. "
                 "Only change allowed write scopes. The supervisor independently freezes and checks your result after this turn. "
+                "Self-review your final diff and tests, correct issues, and report any remaining uncertainty. "
                 "Do not claim acceptance yourself. Start with focused rg/direct reads; use maps/LSP only when needed.\n")
         if repair:
             text += "Repair the observed failure using a new targeted hypothesis; this is the same exact task/session.\n"
@@ -511,7 +547,9 @@ class Supervisor:
             return False
         self._root_execution_origin = self.state['status']
         self.transition("EXECUTING", "exact session repair" if repair else "authorized model edit phase")
-        adapter = self._adapter()
+        from .model_profiles import route
+        adapter, effort = route(self, self._adapter(), "coordinator")
+        effort_option = {"reasoning_effort": effort} if effort else {}
         self._pending_invocation_id = pending['invocation_id'] if pending else uuid.uuid4().hex
         self._pending_attempt_number = pending['attempt'] if pending else self.state['attempts_used'] + 1
         tool_ref = None
@@ -537,7 +575,7 @@ class Supervisor:
             context_start = time.monotonic()
             prompt = self._prompt(repair=repair)
             preflight(proxy, prompt, session_id=self.state["thread_id"] if repair else None,
-                native_children=self.contract["mode"] == "native", read_only=self.contract["task"]["read_only"],
+                native_children=self.contract["mode"] == "native" and not self.profiled, **effort_option, read_only=self.contract["task"]["read_only"],
                 write_authorized=not self.contract["task"]["read_only"], allow_non_git=source_revision(self.state["cwd"]) == "non-git")
             self.state["metrics"]["context_seconds"] = self.state["metrics"].get("context_seconds", 0) + time.monotonic() - context_start
         except Exception as error:
@@ -608,7 +646,7 @@ class Supervisor:
                     session_id=self.state["thread_id"] if repair else None,
                     timeout=invocation_timeout(self, "root"), deadline=self.state["deadline"],
                     cancel_file=self.path / "cancel.yaml", on_process=lambda process: (slot.bind(process), self._on_process(process)),
-                    on_event=self._on_event, native_children=self.contract["mode"] == "native",
+                    on_event=self._on_event, native_children=self.contract["mode"] == "native" and not self.profiled, **effort_option,
                     read_only=self.contract["task"]["read_only"], write_authorized=not self.contract["task"]["read_only"],
                     allow_non_git=source_revision(self.state["cwd"]) == "non-git", log_dir=self.path / "codex")
                 result["slot_wait_ms"] = slot.wait_seconds * 1000
@@ -787,7 +825,7 @@ class Supervisor:
                 progress["status"] = "pending"
             self._save("independent acceptance criterion observed: " + check["id"])
         review = None
-        if (self.contract["mode"] == "managed" and self.state["schema_version"] >= 2
+        if (self.needs_review
                 and not any(progress["required"] and progress["status"] == "failed" for progress in self.state["acceptance"])):
             if not quality_publication_guard("before_final_review"):
                 return False
@@ -910,9 +948,16 @@ class Supervisor:
             self.transition("PREFLIGHT", "schema, source, permissions and finite budgets validated")
             capabilities = self._adapter().capabilities()
             self.state["environment"]["codex_version"] = str(capabilities.get("version", "unobserved"))
-            self.state["environment"]["model_profile"] = json.dumps(
-                {"observation": "installed_config_projection", "settings": capabilities.get("configured_settings", {})},
-                ensure_ascii=False, separators=(",", ":"))
+            if self.profiled:
+                try:
+                    self._profile_preflight(self.state["environment"]["model_profile"])
+                except (HarnessError, OSError, ValueError) as error:
+                    self.transition("BLOCKED_ENVIRONMENT", str(error))
+                    return self.write_report()
+            else:
+                self.state["environment"]["model_profile"] = json.dumps(
+                    {"observation": "installed_config_projection", "settings": capabilities.get("configured_settings", {})},
+                    ensure_ascii=False, separators=(",", ":"))
             self._save("installed CLI capabilities observed")
             if self.contract["mode"] == "managed":
                 from .managed_execution import execute_managed
@@ -945,7 +990,7 @@ class Supervisor:
                 raise HarnessError("No safe execution action for state " + self.state["status"])
         return self.write_report()
 
-    def resume(self, *, repair_journal=False, new_attempt=None, native_disabled_proof=None):
+    def resume(self, *, model_profile=None, repair_journal=False, new_attempt=None, native_disabled_proof=None):
         if new_attempt is not None and (not isinstance(new_attempt,str) or not new_attempt.strip()):
             raise HarnessError("Explicit retry requires a nonempty authorized hypothesis")
         self._explicit_tool_retry = new_attempt is not None
@@ -992,6 +1037,14 @@ class Supervisor:
                     unfinished_agents.append(agent_id)
             if self.state["status"] == "ACCEPTED" and not self.recovery_required:
                 return self.status(verify=True)
+            if model_profile or self.profiled:
+                selected = model_profile or self.state["environment"]["model_profile"]
+                self._profile_preflight(selected)
+                if selected != self.state["environment"]["model_profile"]:
+                    if pending or accounting["intents"].keys() - accounting["completions"].keys():
+                        raise HarnessError("Reconcile pending invocations before a profile switch")
+                    self.state["environment"]["model_profile"] = selected
+                    self._save("Explicit model profile for future invocations: " + selected)
             if new_attempt:
                 if pending is not None:
                     raise HarnessError("Explicit retry cannot retarget an unused bound root reservation")
@@ -1048,6 +1101,14 @@ class Supervisor:
                 self.transition("UNKNOWN_OUTCOME", "interrupted phase; reconcile source and process before any edit")
             if self.state["status"] == "UNKNOWN_OUTCOME":
                 self.transition("RECOVERY_REQUIRED", "owned process is absent; independent verification precedes retry")
+            if (self.profiled and self.contract["mode"] == "native" and not accounting["intents"]
+                    and self.state["status"] == "BLOCKED_ENVIRONMENT" and not self.state["core_run"]
+                    and not self.state["attempts_used"] and not self.state["thread_id"] and not pending):
+                if self.provenance()["snapshot_id"] != self.state["baseline_digest"]:
+                    raise HarnessError("Source changed during blocked profile admission")
+                self.transition("PREFLIGHT", "Profile verified before first dispatch")
+                self._execute()
+                return self._loop()
             unused_initial = (unused_core is not None and unused_core['binding']['purpose'] == 'initial'
                 or preparation_failure is not None and preparation_failure['operation_context'] == 'root_preflight'
                 and preparation_failure['origin_state'] != 'REPAIRING')
@@ -1135,15 +1196,16 @@ class Supervisor:
             "active_run_model_sessions": sum(row["run_id"] == state["run_id"] for row in active) if registry.store else None,
             "uncertain_model_slots": sum(row["unresolved"] and not row["child_alive"] for row in inventory),
             "critical_path": wave.get("critical_path", []) if wave else [],
-            "native_children": "unobservable" if self.contract["mode"] == "native" else "configured_disabled",
-            "native_children_configuration": "inherited_native" if self.contract["mode"] == "native" else "disabled_per_process",
+            "native_children": "unobservable" if self.contract["mode"] == "native" and not self.profiled else "configured_disabled",
+            "native_children_configuration": "inherited_native" if self.contract["mode"] == "native" and not self.profiled else "disabled_per_process",
             "native_children_qualification": "not_tested",
             "native_children_suppression_proof": "native-suppression-proof.yaml" if self.store.path("native-suppression-proof.yaml").exists() else None,
             "native_child_cap": "installed Codex setting; independent of managed slots",
             "generation": state["generation"], "evidence_current": None, "metrics": telemetry.report(state)}
         result.update(progress=self.plan_progress(), generated_at=now(), as_of_generation=state["generation"],
             execution_owner="managed_supervisor" if self.contract["mode"] == "managed" else "codex_native",
-            verification_mode="core_gate_with_fresh_review" if self.contract["mode"] == "managed" and state["schema_version"] >= 2 else "legacy_core_gate",
+            model_profile=state["environment"]["model_profile"],
+            verification_mode="core_gate_with_fresh_review" if self.needs_review else "legacy_core_gate",
             reason_code=state["reason"].split(":", 1)[0] if ":" in state["reason"] else None)
         from .agent_lifecycle import post_invocation_guard, InvocationUnresolved
         unresolved = []
@@ -1187,7 +1249,7 @@ class Supervisor:
         if verify and state["status"] == "ACCEPTED" and self.contract["mode"] == "managed" and not result["progress"]["complete"]:
             result.update(status="STALE", evidence_current=False, reason="DAG_INCOMPLETE: recorded acceptance lacks full plan/integration proof")
             result["metrics"].update(accepted_tasks=0, time_to_acceptance_seconds=None)
-        if verify and state["status"] == "ACCEPTED" and self.contract["mode"] == "managed" and state["schema_version"] >= 2:
+        if verify and state["status"] == "ACCEPTED" and self.needs_review:
             from . import plan_quality
             quality_errors = plan_quality.evidence_errors(self)
             if quality_errors:

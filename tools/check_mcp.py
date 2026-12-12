@@ -21,7 +21,7 @@ async def roundtrip(store):
                                    env={"PYTHONDONTWRITEBYTECODE": "1"})
     async with Client(params) as client:
         tools = await client.list_tools()
-        assert {tool.name for tool in tools.tools} == {"list_runs", "run_status"}
+        assert {tool.name for tool in tools.tools} == {"list_runs", "run_status", "run_next", "impact_summary", "usage"}
         assert all(tool.annotations.read_only_hint and not tool.annotations.open_world_hint for tool in tools.tools)
         listed = await client.call_tool("list_runs", {"limit": 1})
         status = await client.call_tool("run_status", {"run_id": "dummy"})
