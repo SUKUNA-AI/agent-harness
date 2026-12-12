@@ -103,7 +103,8 @@ class NativeHttpDiagnosticsTests(unittest.TestCase):
                 if path.endswith('/permission'): raise TimeoutError('must-not-persist-this-text')
                 raise AssertionError('unexpected route')
             def diagnostics(self): return {'requests': [{'route': '/api/session/{session}/permission', 'error_type': 'TimeoutError'}]}
-        self_root = self.root
+        # The real server receives the canonical working directory, including long Windows names.
+        self_root = self.root.resolve(strict=True)
         adapter = OpenCodeAdapter(sys.executable, environment={}).with_tool_config(render_opencode('baseline', self.root), root=self.root)
         identity = {'binary': {'sha256': 'a'*64}, 'config_sources': [], 'transport_guard': None}
         with patch('agent_harness.opencode_qualification._capture_owned', return_value=subprocess.CompletedProcess([], 0, b'opencode 2.2.5\n', b'')), patch('agent_harness.opencode_qualification.input_identity', return_value=identity), patch('agent_harness.opencode_qualification.NativeServer', FailureServer):
