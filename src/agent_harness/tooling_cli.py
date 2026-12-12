@@ -21,13 +21,19 @@ def _output_path(value):
 
 
 def _private_target(value, root, *, directory=False):
-    from .file_io import canonical_directory
+    from .file_io import canonical_directory, same_directory
     path = _output_path(value)
     # Normalize 8.3 ancestors, keeping the final filename literal for exclusive creation.
     target = canonical_directory(path) if directory else canonical_directory(path.parent) / path.name
     codex = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
     opencode = (Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "opencode").resolve()
-    if any(target.is_relative_to(base) for base in (root.resolve(strict=True), codex, opencode)):
+    protected = (root.resolve(strict=True), codex, opencode)
+    parent = target if directory else target.parent
+    # Windows can address the same tree through different drive or device prefixes.
+    if any(target.is_relative_to(base) for base in protected) or (
+            os.name == "nt" and any(same_directory(ancestor, base)
+                for base in protected if base.anchor != parent.anchor
+                for ancestor in (parent, *parent.parents))):
         raise HarnessError("Choose a private destination outside the source and user configuration")
     return target
 

@@ -1,7 +1,9 @@
 * text=auto eol=lf
 /tests export-ignore
-/native/tests export-ignore
-/native/examples export-ignore
+/native export-ignore
+/tools/build_*.py export-ignore
+/tools/profile_*.py export-ignore
+/tools/release_check.py export-ignore
 /.github export-ignore
 /tools/run_tests.py export-ignore
 /tools/check_*.py export-ignore
