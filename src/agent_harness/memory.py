@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -250,7 +251,6 @@ class Memory:
                 # Atomic output through safe same-directory temporary replacement.
                 target = safe_private(knowledge / (document + ".md"))
                 temp = target.with_name(target.name + ".tmp-" + uuid.uuid4().hex)
-                import os
                 try:
                     with temp.open("x", encoding="utf-8", newline="\n") as stream:
                         stream.write(text + "\n"); stream.flush(); os.fsync(stream.fileno())
@@ -283,15 +283,18 @@ class Memory:
             directory = safe_private(self.root / kind)
             withheld = 0
             if directory.exists():
-                for path in directory.iterdir():
-                    if (examined >= limits["max_inventory_entries"] or count >= limits["max_records"]
-                            or (time.monotonic() - started) * 1000 > limits["deadline_ms"]):
+                with os.scandir(directory) as entries:
+                    while (examined < limits["max_inventory_entries"] and count < limits["max_records"]
+                           and (time.monotonic() - started) * 1000 < limits["deadline_ms"]):
+                        entry = next(entries, None)
+                        if entry is None:
+                            break
+                        examined += 1
+                        if entry.name.endswith(".yaml"):
+                            withheld += 1
+                            count += 1
+                    else:
                         diagnostics.append({"kind": kind, "reason": "scan_bound", "complete": False})
-                        break
-                    examined += 1
-                    if path.suffix == ".yaml":
-                        withheld += 1
-                        count += 1
             metrics.append({"kind": kind, "complete": False, "records_examined": 0, "bytes_read": 0,
                             "withheld_candidates": withheld, "verification": "UNKNOWN"})
         return {"schema_version": 2, "repository_identity": self.repository_identity, "trust_policy": "check-completion-v1",

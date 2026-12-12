@@ -182,7 +182,7 @@ def checkpoint_observation(memory, row, path, current):
     usable = (context_current if bounded else source == "valid") and (not row.get("evidence_ids") or evidence_usable)
     checkpoint = row["checkpoint"]
     if checkpoint == "started" and row.get("goal"):
-        checkpoint = "Goal recorded: " + row["goal"][:480]
+        checkpoint = "Session started for goal " + row["goal"][:480]
     payload = {"checkpoint": checkpoint,
         "next_step": row["next_step"], "goal_generation": row.get("goal_generation", 1),
         "source_validity": "unverified" if bounded else "current" if source == "valid" else "changed",
