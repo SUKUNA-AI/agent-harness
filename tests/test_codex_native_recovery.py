@@ -16,7 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from agent_harness.codex_app_server import StrictCodexAdapter
-from agent_harness.core import digest, process_identity
+from agent_harness.core import HarnessError, digest, process_identity
 from agent_harness import codex_qualification as qualification
 
 FAKE = Path(__file__).resolve().parent / 'tooling' / 'fake_codex_app_server.py'
@@ -132,6 +132,39 @@ class CodexNativeRecoveryTests(unittest.TestCase):
         self.assertEqual(methods.count('thread/resume'), 1)
         resumed = next(row for row in calls(self.root) if row['method'] == 'thread/resume')
         self.assertEqual(resumed['params']['threadId'], first['thread_id'])
+
+    def test_server_reroute_continues_without_redispatch_and_is_pinned_to_catalog(self):
+        # Extend only the test peer's incoming notifications for this test.
+        from agent_harness.codex_tool_catalog import _AppServer
+        original = _AppServer.next_notification
+        def routed(client):
+            message = original(client)
+            if message['method'] == 'turn/started':
+                client.on_notification({'method':'model/rerouted', 'params':{
+                    'threadId':'thread-fixture', 'turnId':'turn-fixture',
+                    'fromModel':'fixture', 'toModel':'effective', 'reason':'serverPolicy'}})
+            return message
+
+        events = []
+        with fixture(self.root, 'complete') as adapter, patch.object(_AppServer, 'next_notification', routed):
+            adapter.requested_model = 'fixture'
+            result = adapter.run('test', cwd=self.root, timeout=2, log_dir=self.root/'logs', on_event=events.append)
+            ref = adapter._native_qualification.receipt
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(result['requested_model'], 'fixture')
+        self.assertEqual(result['effective_model'], 'effective')
+        self.assertEqual(result['model_reroutes'][0]['reason'], 'serverPolicy')
+        self.assertEqual([x['type'] for x in events],
+                         ['thread.started', 'turn.started', 'model.rerouted', 'turn.completed'])
+        self.assertEqual([call['method'] for call in calls(self.root)].count('turn/start'), 1)
+        log = Path(result['logs']['stdout'])
+        # Even with a new hash for a forged log, the pinned runtime catalog disagrees.
+        forged = log.read_bytes().replace(b'"to_model":"effective"', b'"to_model":"other"')
+        log.write_bytes(forged)
+        with self.assertRaisesRegex(HarnessError, 'routing evidence changed'):
+            qualification.verify_qualification_evidence(ref, root=self.root, role='worker',
+                require_execution=True, session_id=result['thread_id'], catalog_artifacts=result['catalog_artifacts'],
+                execution_log={'path':str(log),'sha256':hashlib.sha256(forged).hexdigest()})
 
     def test_missing_exact_session_never_falls_back_to_fresh_thread(self):
         result = self.run_mode('complete', session_id='thread-missing')

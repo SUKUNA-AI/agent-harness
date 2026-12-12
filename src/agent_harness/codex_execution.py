@@ -19,6 +19,7 @@ import uuid
 from collections.abc import Mapping
 from types import MappingProxyType
 
+from .codex_models import EFFORTS, STRICT_VERSIONS, model_name
 from .core import HarnessError, now, process_identity, digest
 from .file_io import read_regular_file
 from .runner import _contained_capture, _start_contained, _terminate, redact
@@ -106,6 +107,46 @@ def _binary_hash(path):
     return h.hexdigest()
 
 
+def _log_digest(path, *, visit=None):
+    """Two bounded passes on one pinned ordinary file, without retaining its contents."""
+    from .file_io import ParentDirectory, _regular, _stamp
+
+    path = Path(path)
+    limit = MAX_LOG_BYTES * 2
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    with ParentDirectory(path) as parent:
+        before = path.lstat()
+        _regular(before, path)
+        if before.st_size > limit:
+            raise HarnessError("Codex log exceeds byte bound")
+        with os.fdopen(parent.open(flags), "rb") as source:
+            opened = os.fstat(source.fileno())
+            if _stamp(opened, cross_api=True) != _stamp(before, cross_api=True):
+                raise HarnessError("Codex log changed while opening")
+            observed = None
+            for attempt in range(2):
+                hasher, total = hashlib.sha256(), 0
+                source.seek(0)
+                reader = source.readline if visit and not attempt else source.read
+                while raw := reader(MAX_EVENT_BYTES + 1):
+                    total += len(raw)
+                    if total > limit:
+                        raise HarnessError("Codex log exceeds byte bound")
+                    hasher.update(raw)
+                    if visit and not attempt:
+                        if len(raw) > MAX_EVENT_BYTES or not raw.endswith(b"\n"):
+                            raise HarnessError("Invalid native log record length or partial line")
+                        visit(raw)
+                if (total != before.st_size or _stamp(opened) != _stamp(os.fstat(source.fileno()))
+                        or attempt and hasher.hexdigest() != observed):
+                    raise HarnessError("Codex log changed during verification")
+                observed = hasher.hexdigest()
+        if _stamp(path.lstat()) != _stamp(before):
+            raise HarnessError("Codex log changed during verification")
+        parent.check()
+        return observed
+
+
 def sanitized(value):
     """Bounded projection; untrusted outputs never become policy or permissions."""
     if isinstance(value, dict):
@@ -128,6 +169,24 @@ def _duplicate_free(pairs):
             raise ValueError("Duplicate JSON event key")
         value[key] = child
     return value
+
+
+class _CaptureQueue(queue.Queue):
+    """Apply backpressure during execution and unblock producers on teardown."""
+
+    def __init__(self):
+        super().__init__(maxsize=64)
+        self.closing = threading.Event()
+        self.truncated = False
+
+    def put(self, item):
+        while not self.truncated:
+            try:
+                return super().put(item, timeout=.05)
+            except queue.Full:
+                if self.closing.is_set():
+                    self.truncated = True
+                    return
 
 
 def _read_stream(source, name, target, inbox):
@@ -227,6 +286,36 @@ class CodexAdapter:
     # durable capture and uncertain-outcome handling.
     _stream_reader = staticmethod(_read_stream)
 
+    requested_model = None
+
+    def with_model(self, model: str):
+        """Select one model explicitly, without changing defaults or provider."""
+        if type(self) is not CodexAdapter or any(
+                name in self.__dict__ for name in ("run", "capabilities", "argv")):
+            raise HarnessError("MODEL_CLONE_CONTRACT_REQUIRED: unsupported transport override")
+        clone = copy.copy(self)
+        clone.requested_model = model_name(model)
+        if hasattr(self, "_tool_config"):
+            clone._tool_config = copy.deepcopy(self._tool_config)
+        return clone
+
+    def list_models(self, *, root, timeout=15):
+        """Explicit discovery only. No thread, turn or inventory qualification."""
+        from .codex_qualification import initialized
+        from .codex_models import model_catalog
+        from .file_io import canonical_directory
+
+        if type(timeout) not in (int, float) or not 0 < timeout <= 60:
+            raise HarnessError("Codex model discovery timeout outside bound")
+        root = canonical_directory(root)
+        adapter = self.with_managed_tools(root=root)
+        client = initialized(adapter, root, timeout, discovery=True)
+        try:
+            return model_catalog(client)
+        finally:
+            client.close()
+            client.drain()
+
     def with_managed_tools(self, *, root):
         """Explicit optional native policy path; legacy exec remains unchanged."""
         if type(self) is not CodexAdapter:
@@ -298,7 +387,21 @@ class CodexAdapter:
                 values[name] = output
             except (OSError, ValueError, subprocess.TimeoutExpired, HarnessError) as error:
                 return {"status": "unavailable", "reason": type(error).__name__, "native_children_disabled": False}
-        return {"status": "observed", "version": values["version"].strip(), "binary_sha256": _binary_hash(self.executable[0]), "json": "--json" in values["exec"], "resume": "SESSION_ID" in values["resume"], "output_schema": "--output-schema" in values["exec"], "resume_output_schema": "--output-schema" in values["resume"], "configured_settings": configured_settings(environment=self.environment), "native_children_disabled": False, "effective_tool_catalog": False, "reviewer_isolation_qualified": False, "suppression_proof": "Separate observed tool inventory bound to this binary/version is required"}
+        version = values["version"].strip()
+        def flag(command, name):
+            return name in values[command].split()
+        return {"status": "observed", "version": version,
+                "binary_sha256": _binary_hash(self.executable[0]),
+                "json": flag("exec", "--json"), "resume": "SESSION_ID" in values["resume"],
+                "output_schema": flag("exec", "--output-schema"),
+                "resume_output_schema": flag("resume", "--output-schema"),
+                "model_flag": flag("exec", "--model"), "resume_model_flag": flag("resume", "--model"),
+                "strict_version_supported": version in STRICT_VERSIONS,
+                "requested_model": self.requested_model,
+                "configured_settings": configured_settings(environment=self.environment),
+                "native_children_disabled": False, "effective_tool_catalog": False,
+                "reviewer_isolation_qualified": False,
+                "suppression_proof": "Separate observed tool inventory bound to this binary/version is required"}
 
     def argv(self, prompt, *, session_id=None, output_schema=None, native_children=False, read_only=False, write_authorized=False, allow_non_git=False, reasoning_effort=None):
         if not isinstance(prompt, str) or not prompt or len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES or "\x00" in prompt:
@@ -307,7 +410,7 @@ class CodexAdapter:
             raise HarnessError("Agent mode flags must be booleans")
         if session_id is not None and (not isinstance(session_id, str) or not SESSION.fullmatch(session_id)):
             raise HarnessError("An exact safe session ID is required; --last is forbidden")
-        if reasoning_effort is not None and (not isinstance(reasoning_effort, str) or reasoning_effort not in {"medium", "high", "ultra"}):
+        if reasoning_effort is not None and (not isinstance(reasoning_effort, str) or reasoning_effort not in EFFORTS):
             raise HarnessError("Unsupported explicit managed worker reasoning effort")
         argv = list(self.executable)
         for name, value in getattr(self, "_tool_config", {}).get("mcp_servers", {}).items():
@@ -334,6 +437,8 @@ class CodexAdapter:
         argv += ["exec"]
         if session_id is not None:
             argv += ["resume", session_id]
+        if self.requested_model is not None:
+            argv += ["--model", model_name(self.requested_model)]
         argv += ["--json"]
         if allow_non_git:
             argv += ["--skip-git-repo-check"]
@@ -370,11 +475,14 @@ class CodexAdapter:
         stdout_path, stderr_path = log_dir / (execution_id + ".jsonl"), log_dir / (execution_id + ".stderr.log")
         for path in (stdout_path, stderr_path):
             _ordinary(path, missing_ok=True)
-        inbox = queue.Queue(maxsize=0)
+        inbox = _CaptureQueue()
         process = job = None
         readers = []
         started = time.monotonic()
         result = {"status": "unknown_outcome", "thread_id": session_id, "process": None, "usage": None, "events": 0, "observable_tool_calls": 0, "logs": {"stdout": str(stdout_path), "stderr": str(stderr_path)}, "error": None, "exit_code": None, "started_at": now(), "outcome_known": False, "process_tree_stopped": False}
+        if self._stream_reader is _read_stream:
+            # exec JSONL does not attest the server's selected model.
+            result.update(requested_model=self.requested_model, effective_model=None, model_reroutes=[])
         if self.environment is not None:
             result["environment_digest"] = digest(dict(self.environment))
         terminal = None
@@ -482,8 +590,11 @@ class CodexAdapter:
                         pass
                 _stop_owned_tree(process, job, identity)
                 result["process_tree_stopped"] = True
+                inbox.closing.set()
                 for reader in readers:
                     reader.join(timeout=3)
+                if inbox.truncated:
+                    result["error"], fatal = "Log capture incomplete during shutdown", True
                 while not inbox.empty():
                     consume(*inbox.get_nowait())
                 if any(reader.is_alive() for reader in readers):
@@ -508,6 +619,7 @@ class CodexAdapter:
             if isinstance(error, KeyboardInterrupt):
                 result["status"] = "cancelled"
         finally:
+            inbox.closing.set()
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
             try:
@@ -533,5 +645,5 @@ class CodexAdapter:
             result["turn_started"] = turn_started
             result["turn_completed"] = completed and not fatal
             result["finished_at"] = now()
-            result["log_sha256"] = {name: hashlib.sha256(read_regular_file(path, max_bytes=MAX_LOG_BYTES * 2)).hexdigest() for name, path in (("stdout", stdout_path), ("stderr", stderr_path)) if path.exists()}
+            result["log_sha256"] = {name: _log_digest(path) for name, path in (("stdout", stdout_path), ("stderr", stderr_path)) if path.exists()}
         return result

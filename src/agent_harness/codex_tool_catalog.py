@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from .codex_execution import _binary_hash, _duplicate_free, _stop_owned_tree, sanitized
+from .codex_execution import _CaptureQueue, _binary_hash, _duplicate_free, _stop_owned_tree, sanitized
 from .core import HarnessError, digest, now, process_identity
 from .runner import _start_contained
 
@@ -72,7 +72,7 @@ class _AppServer:
     """One contained stdio client, sequential RPCs, bounded strict JSONL."""
     def __init__(self, argv, root, environment, timeout, *, on_notification=None, on_request=None):
         self.deadline = time.monotonic() + timeout
-        self.inbox = queue.Queue()
+        self.inbox = _CaptureQueue()
         self.process, self.job = _start_contained(argv, str(root), env=environment, stdin=subprocess.PIPE)
         self.identity = process_identity(self.process.pid)
         self.sequence = 0
@@ -242,6 +242,8 @@ class _AppServer:
 
     def drain(self):
         """After cleanup, trailing corrupt/partial data must still fail closed."""
+        if self.inbox.truncated:
+            raise HarnessError("MCP_CLIENT_TRAILING_CAPTURE_INCOMPLETE")
         while not self.inbox.empty():
             kind, value = self.inbox.get_nowait()
             if kind == "eof":
@@ -254,6 +256,7 @@ class _AppServer:
                 self.on_notification(value)
 
     def close(self):
+        self.inbox.closing.set()
         try:
             # Never flush/close stdin before stopping the owned tree. A peer
             # may have closed its read end while a live descendant remains, or

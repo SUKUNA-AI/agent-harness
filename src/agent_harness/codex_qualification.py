@@ -11,9 +11,9 @@ import json
 import os
 from pathlib import Path
 import time
-from types import MappingProxyType
 
-from .codex_execution import _binary_hash, _codex_home, _duplicate_free, sanitized
+from .codex_execution import _binary_hash, _codex_home, _log_digest, _duplicate_free, sanitized
+from .codex_models import STRICT_VERSIONS, model_catalog, model_name, validate_reroute
 from .codex_tool_catalog import _AppServer, _toml, MAX_SERVERS, MAX_TOOLS, MAX_CURSOR_BYTES
 from .core import HarnessError, digest, now
 from .file_io import canonical_directory, read_regular_file
@@ -21,7 +21,6 @@ from .opencode_qualification import read_context_manifest
 from .supervisor_store import atomic_write
 
 ISSUER=object()
-OBSERVED_VERSION='codex-cli 0.167.0'
 TTL=60
 DISABLED=('shell_tool','multi_agent','multi_agent_v2','apps','plugins','remote_plugin','browser_use',
     'computer_use','image_generation','code_mode','code_mode_only','code_mode_host','tool_suggest',
@@ -56,6 +55,7 @@ def identity(adapter,root):
     root=canonical_directory(root);info=root.stat()
     environment=dict(adapter.environment if adapter.environment is not None else os.environ)
     return {'binary_sha256':_binary_hash(adapter.executable[0]),'argv':list(adapter.executable),
+        'requested_model':adapter.requested_model,
         'launchers':[{'path':str(Path(x).resolve()),'sha256':hashlib.sha256(read_regular_file(x)).hexdigest()}
             for x in adapter.executable[1:] if Path(x).is_file()],
         'root':str(root),'directory_identity':[info.st_dev,info.st_ino],
@@ -64,13 +64,14 @@ def identity(adapter,root):
         'metadata_sha256':hashlib.sha256(read_regular_file(adapter.metadata_path,max_bytes=4*1024*1024)).hexdigest(),
         'implementation':[{'path':str(Path(__file__).with_name(name)),
             'sha256':hashlib.sha256(read_regular_file(Path(__file__).with_name(name))).hexdigest()}
-            for name in ('codex_qualification.py','codex_app_server.py','codex_policy_probe.py','codex_tool_catalog.py','codex_execution.py','runner.py')]}
+            for name in ('codex_models.py','codex_qualification.py','codex_app_server.py','codex_policy_probe.py','codex_tool_catalog.py','codex_execution.py','runner.py')]}
 
 
 def args(adapter,*,discovery=False):
     config={'agents':{'enabled':False},'features':{name:False for name in DISABLED},'web_search':'disabled',
         'tools':{'update_plan':{'enabled':False},'experimental_request_user_input':{'enabled':False}}}
     if not discovery:config.update(adapter.tool_config)
+    if adapter.requested_model is not None:config['model']=model_name(adapter.requested_model)
     # Disable declared user/project servers before initialization. Unknown
     # managed servers are subsequently rejected by the native census.
     import tomllib
@@ -104,9 +105,17 @@ def initialized(adapter,root,timeout,*,discovery=False,on_notification=None,on_r
         client.close();raise
 
 
-def thread(client,root,role,*,config=None,session_id=None,ephemeral=False):
+def effective_policy(response):
+    policy = response.get("approvalPolicy")
+    if not isinstance(policy, (str, dict)) or not policy:
+        raise HarnessError("Native approval policy unavailable")
+    return {key:response.get(key) for key in ("approvalPolicy","approvalsReviewer","sandbox")}
+
+
+def thread(client,root,role,*,config=None,session_id=None,ephemeral=False,model=None):
     params={'cwd':str(root),'config':config or {},'environments':[],'runtimeWorkspaceRoots':[str(root)],
         'sandbox':'workspace-write' if role=='worker' else 'read-only'}
+    if model is not None:params['model']=model_name(model)
     if session_id is None:
         params.update(ephemeral=ephemeral,dynamicTools=READ_TOOLS,allowProviderModelFallback=False)
         response=client.request('thread/start',params)
@@ -117,6 +126,8 @@ def thread(client,root,role,*,config=None,session_id=None,ephemeral=False):
     if (not isinstance(value,dict) or not isinstance(value.get('id'),str) or value.get('cwd')!=str(root)
             or session_id is not None and value['id']!=session_id):
         raise HarnessError('EXACT_RESUME_DRIFT: native thread identity/worktree mismatch')
+    if model is not None and response.get('model')!=model:
+        raise HarnessError('Native effective model differs from request')
     sandbox=response.get('sandbox',{})
     if sandbox.get('type')!=('workspaceWrite' if role=='worker' else 'readOnly'):
         safe={key:sandbox.get(key)for key in ('type','writableRoots','excludeSlashTmp','excludeTmpdirEnvVar')}
@@ -297,24 +308,31 @@ def qualify(adapter,*,root,role,evidence_dir,timeout=60,session_id=None):
     if role not in {'worker','reviewer','planner'}:raise HarnessError('Unknown strict Codex role')
     if type(timeout) not in (int,float) or not 0<timeout<=120:raise HarnessError('Native Codex qualification timeout bound')
     from .codex_execution import CodexAdapter
-    if CodexAdapter.capabilities(adapter).get('version')!=OBSERVED_VERSION:
-        raise HarnessError('UNSUPPORTED_CAPABILITY: native Codex version is not qualified')
+    from datetime import datetime, timezone, timedelta
+    deadline=time.monotonic()+timeout
+    capabilities=CodexAdapter.capabilities(adapter,deadline=(datetime.now(timezone.utc)+timedelta(seconds=timeout)).isoformat())
+    if (capabilities.get('version') not in STRICT_VERSIONS or not capabilities.get('json')
+            or not capabilities.get('resume') or adapter.requested_model is not None and
+            not (capabilities.get('model_flag') and capabilities.get('resume_model_flag'))):
+        raise HarnessError('UNSUPPORTED_CAPABILITY: native Codex version or CLI contract is not qualified')
     root=canonical_directory(root)
     if str(root)!=adapter.tool_root:raise HarnessError('Native Codex qualification worktree mismatch')
     if adapter.read_context and role=='worker':raise HarnessError('External read context requires a read-only role')
-    deadline=time.monotonic()+timeout
     client=None
     try:
-        client=initialized(adapter,root,min(15,timeout),discovery=True)
-        config=client.request('config/read',{'cwd':str(root),'includeLayers':False}).get('config',{})
+        remaining=deadline-time.monotonic()
+        if remaining<=0:raise HarnessError('Native Codex qualification deadline exhausted')
+        client=initialized(adapter,root,min(15,remaining),discovery=True)
+        config=client.request('config/read',{'cwd':str(root),'includeLayers':False}).get('config')
+        if not isinstance(config,dict):raise HarnessError('Native effective configuration unavailable')
         if role=='worker' and (config.get('sandbox_mode')=='read-only' or config.get('default_permissions') is not None):
             raise HarnessError('Installed native permissions prohibit or require separate qualification of task writes')
-        model=config.get('model');provider=config.get('model_provider') or 'openai'
-        if not isinstance(model,str) or not model:
-            models=client.request('model/list',{'includeHidden':True}).get('data',[])
-            defaults=[item['id'] for item in models if item.get('isDefault')]
-            if len(defaults)!=1:raise HarnessError('Selected native model is not resolved')
-            model=defaults[0]
+        model=adapter.requested_model or config.get('model')
+        provider=config.get('model_provider') or 'openai'
+        models=model_catalog(client)
+        selected=[item for item in models if (item['model']==model if model else item['isDefault'])]
+        if len(selected)!=1:raise HarnessError('Selected native model is not resolved; no model fallback')
+        model=selected[0]['model']
         hooks=hook_identity(adapter,client,root)
     finally:
         if client is not None:client.close();client.drain()
@@ -354,16 +372,24 @@ def qualify(adapter,*,root,role,evidence_dir,timeout=60,session_id=None):
         if remaining<=0:raise HarnessError('Native Codex qualification deadline exhausted')
         client=initialized(clone,root,remaining)
         if hook_identity(clone,client,root)!=hooks:raise HarnessError('Native hook authority changed')
-        response=thread(client,root,role,config=clone.tool_config,ephemeral=True)
+        response=thread(client,root,role,config=clone.tool_config,ephemeral=True,model=clone.requested_model)
+        policy=effective_policy(response)
         if response.get('model')!=model or response.get('modelProvider')!=provider:
             raise HarnessError('Native selected model/provider changed')
         mcp_catalog,connected=census(client,response['thread']['id'],clone.tool_config)
         catalog=complete_catalog(mcp_catalog,builtins)
-        if session_id is not None:thread(client,root,role,config=clone.tool_config,session_id=session_id)
+        if session_id is not None:
+            resumed=thread(client,root,role,config=clone.tool_config,session_id=session_id,model=clone.requested_model)
+            if resumed.get('model')!=model or resumed.get('modelProvider')!=provider or effective_policy(resumed)!=policy:
+                raise HarnessError('EXACT_RESUME_DRIFT: native model, provider or effective policy changed')
     finally:
         if client is not None:client.close();client.drain()
     subject=identity(clone,root)
-    proof={'schema_version':1,'kind':'codex-native-core-qualification','proof_id':__import__('uuid').uuid4().hex,
+    if subject['binary_sha256']!=capabilities['binary_sha256']:
+        raise HarnessError('Native Codex binary changed during qualification')
+    proof={'schema_version':2,'kind':'codex-native-core-qualification',
+        'cli_version':capabilities['version'],'model_entry':selected[0],'effective_policy':policy,
+        'proof_id':__import__('uuid').uuid4().hex,
         'root':str(root),'role':role,'model':model,'model_provider':provider,'identity':subject,
         'metadata':metadata_ref,'metadata_source':{**original_ref,'model_digest':digest(original)},
         'native_policy_probe':native_probe,'hooks':hooks,'runtime_dir':str(runtime),'catalog':catalog,
@@ -381,10 +407,26 @@ def verify_qualification_evidence(ref,*,root,role,require_execution=False,sessio
     proof=strict_json(raw)
     fields={'schema_version','kind','proof_id','root','role','model','model_provider','identity','metadata','metadata_source',
         'native_policy_probe','hooks','runtime_dir','catalog','catalog_digest','mcp_catalog','builtins','connected_mcp_servers','read_context','created_at'}
-    if (not isinstance(proof,dict) or set(proof)!=fields or proof['schema_version']!=1
+    if isinstance(proof,dict) and proof.get('schema_version')==2:
+        fields.update({'cli_version','model_entry','effective_policy'})
+    if (not isinstance(proof,dict) or set(proof)!=fields or proof['schema_version'] not in (1,2)
             or proof['kind']!='codex-native-core-qualification' or proof['root']!=str(canonical_directory(root))
             or proof['role']!=role or digest(proof['catalog'])!=proof['catalog_digest']):
         raise HarnessError('Native Codex qualification subject changed')
+    if proof['schema_version']==1 and 'requested_model' in proof['identity']:
+        raise HarnessError('Native Codex model-bound qualification cannot be downgraded')
+    if proof['schema_version']==2:
+        requested=proof['identity'].get('requested_model')
+        entry=proof['model_entry']
+        policy=proof['effective_policy']
+        if ('requested_model' not in proof['identity'] or proof['cli_version'] not in STRICT_VERSIONS
+                or not isinstance(entry,dict) or entry.get('model')!=proof['model']
+                or not isinstance(entry.get('supportedReasoningEfforts'),list)
+                or requested is not None and model_name(requested)!=proof['model']
+                or not isinstance(policy,dict) or effective_policy(policy)!=policy
+                or not isinstance(policy.get('sandbox'),dict)
+                or policy['sandbox'].get('type')!=('workspaceWrite' if role=='worker' else 'readOnly')):
+            raise HarnessError('Native Codex model, policy or version changed')
     for field in ('metadata','native_policy_probe'):
         item=proof[field]
         if (not isinstance(item,dict) or set(item)!={'path','sha256'}
@@ -428,7 +470,7 @@ def verify_qualification_evidence(ref,*,root,role,require_execution=False,sessio
                 or item.get('mcp_calls')!=(['read_file'] if item['scenario']=='mcp__fixture__read_file' else [])):
             raise HarnessError('Native Codex negative/positive policy evidence is not confirmed')
         for name,path in item['logs'].items():
-            if hashlib.sha256(read_regular_file(path,max_bytes=32*1024*1024)).hexdigest()!=item['log_sha256'][name]:
+            if _log_digest(path)!=item['log_sha256'][name]:
                 raise HarnessError('Native Codex policy probe log changed')
     if not require_execution:return proof
     if not session_id or not isinstance(catalog_artifacts,list) or len(catalog_artifacts)!=1:
@@ -452,15 +494,39 @@ def verify_qualification_evidence(ref,*,root,role,require_execution=False,sessio
         raise HarnessError('Native Codex runtime invocation/turn identity changed')
     if not isinstance(execution_log,dict) or set(execution_log)!={'path','sha256'}:
         raise HarnessError('Native Codex completion lacks pinned normalized log')
-    raw=read_regular_file(execution_log['path'],max_bytes=32*1024*1024)
-    if hashlib.sha256(raw).hexdigest()!=execution_log['sha256'] or not raw.endswith(b'\n'):
+    current = proof['model']
+    reroutes = []
+    stage = 'thread.started'
+    def visit(line):
+        nonlocal stage, current
+        event = strict_json(line)
+        if not isinstance(event, dict) or event.get('execution_id') != execution_id:
+            raise HarnessError('Native Codex catalog/log invocation identity changed')
+        kind = event.get('type')
+        if kind == 'thread.started' and stage == kind and event.get('thread_id') == session_id:
+            if proof['schema_version'] == 2 and (event.get('effective_model') != current
+                    or event.get('requested_model') != proof['identity']['requested_model']):
+                raise HarnessError('Native Codex initial model changed')
+            stage = 'turn.started'
+        elif kind == 'turn.started' and stage == kind:
+            stage = 'running'
+        elif stage == 'running' and kind == 'model.rerouted':
+            if (event.get('turn_id') != rows[1]['turn_id'] or event.get('thread_id') != session_id
+                    or len(reroutes) >= 64):
+                raise HarnessError('Native Codex model reroute subject changed')
+            current = validate_reroute(event.get('from_model'), event.get('to_model'), event.get('reason'), current)
+            reroutes.append({key:event[key] for key in ('thread_id','turn_id','from_model','to_model','reason')})
+        elif stage == 'running' and kind == 'turn.completed':
+            stage = 'complete'
+        elif stage != 'running' or kind != 'item.completed':
+            raise HarnessError('Native Codex completion stream is out of order')
+
+    if _log_digest(execution_log['path'],visit=visit) != execution_log['sha256']:
         raise HarnessError('Native Codex normalized log changed')
-    events=[strict_json(line)for line in raw.splitlines()]
-    if any(event.get('execution_id')!=execution_id for event in events):
-        raise HarnessError('Native Codex catalog/log invocation identity changed')
-    if (sum(event.get('type')=='thread.started' and event.get('thread_id')==session_id for event in events)!=1
-            or sum(event.get('type')=='turn.started'for event in events)!=1
-            or sum(event.get('type')=='turn.completed'for event in events)!=1
-            or any(event.get('type')in{'turn.failed','turn.interrupted'}for event in events)):
+    if stage != 'complete':
         raise HarnessError('Native Codex completion stream is incomplete')
+    if proof['schema_version'] == 2 or reroutes:
+        if (rows[0].get('effective_model') != proof['model'] or rows[0].get('model_reroutes_digest') != digest([])
+                or rows[1].get('effective_model') != current or rows[1].get('model_reroutes_digest') != digest(reroutes)):
+            raise HarnessError('Native Codex routing evidence changed')
     return proof

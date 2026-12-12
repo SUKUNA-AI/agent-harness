@@ -109,6 +109,14 @@ class CodexExecutionTests(unittest.TestCase):
         result = self.run_fake("mode-check", read_only=True)
         self.assertEqual(result["status"], "completed", result)
 
+    def test_legacy_exec_request_is_not_proof_of_effective_model(self):
+        result = self.adapter.with_model('requested').run('mode-check', cwd=self.cwd,
+            read_only=True, log_dir=self.logs, timeout=5)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['requested_model'], 'requested')
+        self.assertIsNone(result['effective_model'])
+        self.assertEqual(result['model_reroutes'], [])
+
     def test_missing_usage_unavailable_and_model_failure_not_accepted(self):
         result = self.run_fake("no-usage")
         self.assertEqual(result["status"], "completed")
@@ -186,7 +194,7 @@ class CodexExecutionTests(unittest.TestCase):
         self.assertFalse(any("danger" in x or x == "--yolo" for x in argv))
 
     def test_managed_role_effort_is_per_invocation_and_not_persisted(self):
-        for effort in ("medium", "high", "ultra"):
+        for effort in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
             with self.subTest(effort=effort):
                 argv = self.adapter.argv("fix", reasoning_effort=effort)
                 self.assertIn(f'model_reasoning_effort="{effort}"', argv)
@@ -197,7 +205,7 @@ class CodexExecutionTests(unittest.TestCase):
         self.assertIn('model_reasoning_effort="high"', resumed)
         self.assertIn('sandbox_mode="read-only"', resumed)
         self.assertIn("resume", resumed)
-        for invalid in ("low", "max", "invalid", True, [], {}):
+        for invalid in ("", "Max", "invalid", True, [], {}):
             with self.assertRaises(HarnessError):
                 self.adapter.argv("fix", reasoning_effort=invalid)
 
