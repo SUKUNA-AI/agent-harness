@@ -20,6 +20,18 @@ def _output_path(value):
     return path
 
 
+def _private_target(value, root, *, directory=False):
+    from .file_io import canonical_directory
+    path = _output_path(value)
+    # Normalize 8.3 ancestors, keeping the final filename literal for exclusive creation.
+    target = canonical_directory(path) if directory else canonical_directory(path.parent) / path.name
+    codex = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
+    opencode = (Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "opencode").resolve()
+    if any(target.is_relative_to(base) for base in (root.resolve(strict=True), codex, opencode)):
+        raise HarnessError("Choose a private destination outside the source and user configuration")
+    return target
+
+
 def _opencode_catalog(config, root, role, evidence_dir, profile):
     from .execution import require_native_dependencies
     from .opencode_execution import OpenCodeAdapter
@@ -134,10 +146,8 @@ def dispatch(argv):
             if not root.is_absolute() or not root.is_dir():
                 raise HarnessError("Graph source root must be absolute")
             if args.command == "snapshot":
+                target = _private_target(args.output, root)
                 manifest = source_snapshot(root)
-                target = _output_path(args.output)
-                if target == root or root in target.parents:
-                    raise HarnessError("Frozen manifest must live outside the source")
                 atomic_write(target, dumps(manifest).encode("utf-8"), exclusive=True)
                 result = {"status": "FROZEN", "source_snapshot_digest": manifest["digest"], "path": str(target)}
             elif args.command == "index-build":
@@ -186,11 +196,8 @@ def dispatch(argv):
                     result["client_catalog"] = {"status": "BLOCKED", "client_catalog_verified": False,
                         "reason": "Tool dependencies are not ready for native qualification"}
                 elif args.command == "qualify":
-                    evidence = _output_path(args.evidence_dir)
-                    codex = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
-                    opencode = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).resolve() / "opencode"
-                    if (not evidence.is_dir() or evidence.is_symlink()
-                            or any(evidence == p or p in evidence.parents for p in (root, codex, opencode))):
+                    evidence = _private_target(args.evidence_dir, root, directory=True)
+                    if not evidence.is_dir() or evidence.is_symlink():
                         raise HarnessError("Qualification requires an existing private directory outside source/user config")
                     qualifier = _codex_catalog if args.backend == "codex" else _opencode_catalog
                     result["client_catalog"] = qualifier(native, root, role, evidence, runtime_profile)
@@ -216,11 +223,8 @@ def dispatch(argv):
                 result["live_execution"] = "BLOCKED_NOT_QUALIFIED"
                 result["reason"] = "Help/config/dependency probes are not live model/session/permissions qualification"
             if args.command == "apply":
-                target = _output_path(args.output)
-                codex = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
-                opencode = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).resolve() / "opencode"
-                if (target.exists() or target.is_symlink() or root == target or root in target.parents
-                        or codex == target or codex in target.parents or opencode == target or opencode in target.parents):
+                target = _private_target(args.output, root)
+                if target.exists() or target.is_symlink():
                     raise HarnessError("Apply writes only a NEW private per-run file outside source/user config roots")
                 if not target.parent.is_dir():
                     raise HarnessError("Create the private output directory explicitly before apply")

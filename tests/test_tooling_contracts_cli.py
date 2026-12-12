@@ -82,6 +82,14 @@ class ToolingContractCLITests(unittest.TestCase):
                     target = str(private / ".." / "source" / "forbidden")
                     self.assertEqual(dispatch([command, "--root", str(source), "--output", target, *args]), 2)
                 self.assertEqual(dispatch(["apply", "--root", str(source), "--output", str(home / "config.toml"), "--apply"]), 2)
+                if os.name == "nt":
+                    from test_path_identity import short_path
+                    for restricted in (home, source):
+                        alias = short_path(restricted)
+                        for command, args in (("apply", ["--apply"]), ("snapshot", [])):
+                            self.assertEqual(dispatch([command, "--root", str(source.resolve()), "--output",
+                                str(alias / "config.toml"), *args]), 2)
+                        self.assertFalse((restricted / "config.toml").exists())
                 target = private / "tools.toml"
                 self.assertEqual(dispatch(["apply", "--root", str(source), "--output", str(target), "--apply"]), 0)
                 self.assertEqual(tomllib.loads(target.read_text()), {"mcp_servers": {}})
