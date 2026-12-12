@@ -15,7 +15,7 @@ import warnings
 
 from .context import _path, _root
 from .core import HarnessError, _git, canonical, digest
-from .file_io import FileReadError, ParentDirectory, _read_regular_file
+from .file_io import FileReadError, ParentDirectory, _read_regular_file, hash_regular_siblings
 from . import native
 from .execution_ledger import sanitized
 from .impact_cache import locked_cache
@@ -90,6 +90,9 @@ def _extract(name, text):
     return [imports, definitions, refs, sorted(reasons)]
 
 
+_HASH = re.compile(r"[a-f0-9]{32}")
+
+
 def _decode(payload, lines):
     if payload is None:
         return None
@@ -98,7 +101,7 @@ def _decode(payload, lines):
         if (isinstance(record, list) and len(record) == 4 and isinstance(record[3], list)
                 and len(record[3]) <= len(PARTIAL) and set(record[3]) <= PARTIAL
                 and all(isinstance(group, dict) and len(group) <= MAX_LOCAL and all(
-                    re.fullmatch(r"[a-f0-9]{32}", key) and type(line) is int and 1 <= line <= lines
+                    _HASH.fullmatch(key) and type(line) is int and 1 <= line <= lines
                     for key, line in group.items()) for group in record[:3])):
             return record
     except (TypeError, ValueError, RecursionError):
@@ -107,15 +110,23 @@ def _decode(payload, lines):
 
 
 def _source_bytes(paths, files, reasons, load):
-    names = list(paths)
-    if not load and hasattr(native, "hash_files"):
-        for i in range(0, len(names), 256):
-            batch = names[i:i + 256]
-            rows = native.hash_files([paths[name][0] for name in batch], max_bytes=262144)
-            for name, row in zip(batch, rows, strict=True):
-                if Path(row["path"]) != paths[name][0] or row["bytes"] != paths[name][1]:
-                    raise HarnessError("Source changed during impact analysis")
-                files[name] = row["sha256"]
+    if not load:
+        # Select before dispatch. Never hide a native refusal by retrying.
+        names = sorted(paths, key=lambda n: str(paths[n][0].parent))
+        inputs = [paths[name][0] for name in names]
+        mode = native._mode()
+        if mode == "native" or (mode == "auto" and os.name != "nt"):
+            rows = native.hash_files(inputs, max_bytes=262144)
+        else:
+            if mode == "auto":
+                native.find_binary()  # Still verify the installed binary.
+            rows = []
+            for _, group in groupby(inputs, key=lambda path: str(path.parent)):
+                rows.extend(hash_regular_siblings(list(group), max_bytes=262144))
+        for name, row in zip(names, rows, strict=True):
+            if Path(row["path"]) != paths[name][0] or row["bytes"] != paths[name][1]:
+                raise HarnessError("Source changed during impact analysis")
+            files[name] = row["sha256"]
         return {}
     # Reuse the pinned ancestor chain for adjacent siblings. A leaf still
     # requires two reads and identity checks, independent of its timestamps.
@@ -134,8 +145,7 @@ def _source_bytes(paths, files, reasons, load):
                     reasons.add("source_read_unavailable")
                     continue
                 files[name] = hashlib.sha256(data).hexdigest()
-                if load:
-                    sources[name] = data
+                sources[name] = data
     return sources
 
 

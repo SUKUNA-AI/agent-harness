@@ -171,9 +171,39 @@ class ImpactTests(unittest.TestCase):
             return [{"path": str(path), "sha256": hashlib.sha256(b"stale").hexdigest(),
                      "bytes": path.stat().st_size} for path in paths]
 
-        with patch.object(impact.native, "hash_files", changed, create=True):
+        with patch.object(impact.native, "_mode", return_value="native"), \
+                patch.object(impact.native, "hash_files", changed):
             with self.assertRaisesRegex(HarnessError, "changed"):
                 self.lookup(cache_dir=self.cache)
+
+    def test_grouped_final_hash_rechecks_each_sibling_and_validates_bytes(self):
+        seen = []
+
+        def changed(group, *, max_bytes):
+            self.assertEqual(len({p.parent for p in group}), 1)
+            self.assertEqual(max_bytes, 262144)
+            seen.extend(path.name for path in group)
+            return [{"path": str(path), "sha256": "0" * 64, "bytes": path.stat().st_size} for path in group]
+
+        mode = "auto" if os.name == "nt" else "python"
+        with patch.object(impact.native, "_mode", return_value=mode), \
+                patch.object(impact.native, "find_binary", return_value=None) as verify, \
+                patch.object(impact, "hash_regular_siblings", side_effect=changed), \
+                patch.object(impact.native, "hash_files", side_effect=AssertionError("unexpected dispatch")):
+            with self.assertRaisesRegex(HarnessError, "changed"):
+                self.lookup(cache_dir=self.cache)
+        self.assertCountEqual(seen, ["auth.py", "base.py", "client.py", "test_client.py", "test_security.py"])
+        if mode == "auto":
+            verify.assert_called_once_with()
+        self.assertFalse(list(self.cache.iterdir()))
+
+    def test_no_retry_after_native_refusal(self):
+        with patch.object(impact.native, "_mode", return_value="native"), \
+                patch.object(impact.native, "hash_files", side_effect=HarnessError("refused")), \
+                patch.object(impact, "hash_regular_siblings", side_effect=AssertionError("fallback")):
+            with self.assertRaisesRegex(HarnessError, "refused"):
+                self.lookup(cache_dir=self.cache)
+        self.assertFalse(list(self.cache.iterdir()))
 
     @unittest.skipUnless(shutil.which("git"), "Git not installed")
     def test_since_commit_and_worktree_delta(self):
