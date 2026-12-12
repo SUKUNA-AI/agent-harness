@@ -1,4 +1,4 @@
-# Динамические агенты и DAG — 1.7.0
+# Динамические агенты и DAG — 1.8.0
 
 [Supervisor](EXECUTION_SUPERVISOR_RU.md) · [Координация](ORCHESTRATION_RU.md) · [Приёмка](ACCEPTANCE.md)
 
@@ -7,7 +7,7 @@ native child cap и supervisor global quota имеют разную семант
 
 | Режим | Кто управляет model sessions | Ограничение |
 | --- | --- | --- |
-| `mode: native` | Одна coordinator session Codex; её native children остаются под управлением Codex | Contract managed concurrency=1; default child cap=5, explicit 12; primary не включён |
+| `mode: native` | В профильном запуске координатор делает правку. Код проверяет отдельная сессия ревьюера | По одному вызову за раз. Вложенная делегация выключена |
 | `mode: managed` | Supervisor запускает отдельные Codex exec/resume в принадлежащих run worktrees | Contract cap 1–12; global active model sessions≤12, включая planner, reviewer и integration owner; reviewers≤3 |
 
 Локальный Python controller не потребляет model slot. Другой managed run с
@@ -54,7 +54,10 @@ flowchart TD
 
 </details>
 
-Scheduler ранжирует ready nodes по оставшемуся критическому пути и impact.
+После завершения исполнителя планировщик пересматривает очередь и запускает
+доступные независимые узлы, пока другие продолжают работу. Для зависимого узла
+нужно завершить его предпосылки. Интеграцию в итоговую копию выполняет один процесс.
+Порядок зависит от длины оставшегося критического пути и влияния изменений.
 Observed durations уточняют estimates. Spawn cost может исключить лишний
 короткий параллельный node. Это heuristic, не точный ETA и не доказанный
 оптимум. Заблокированные dependencies не порождают бесполезные sessions.
@@ -63,6 +66,11 @@ reviewer могут работать одновременно во всех runs
 свободные слоты могут занимать другие роли. Меньший contract cap сохраняется.
 
 ## Effort managed-ролей
+
+В `work start` и `task` с профилем действует [таблица ролей](CLI_REFERENCE_RU.md#профиль-модели).
+Её значения имеют приоритет над прежним выбором усилия по риску.
+При высоком риске `owner` переходит на маршрут специалиста.
+Правила ниже относятся к прежнему контракту без профиля.
 
 Узел плана может задать `reasoning_effort`. Owner/architect/diagnostician
 допускают `medium` или `high`, reviewer — `high` или `ultra`. Без override
@@ -76,7 +84,7 @@ Native-роли из TOML и native child cap настраиваются отд�
 
 ## Подавление рекурсивного native spawn
 
-Managed workers получают локальные CLI overrides:
+Управляемые исполнители и профильный координатор получают локальные параметры CLI.
 
 ```text
 codex -c agents.enabled=false -c features.multi_agent_v2=false exec --json ...

@@ -8,6 +8,9 @@ criteria. Семантический source review не заменяет runtime
 
 | Модуль | Ответственность |
 | --- | --- |
+| `model_profiles.py`, `codex_models.py` | Маршруты ролей и проверка доступности моделей |
+| `recipes.py`, `impact.py` | План из сценария, связи исходников и подсказки для проверок |
+| `observation_index.py`, `impact_cache.py` | Восстанавливаемые индексы событий и анализа кода |
 | `work_contract.py`, `scheduling.py` | Closed schema, semantic plan validation, finite DAG |
 | `supervisor.py`, `managed_execution.py` | FSM и orchestration; модель редактирует до freeze |
 | `codex_execution.py`, `agent_lifecycle.py` | argv, exact session, process containment, global leases, worktrees |
@@ -56,6 +59,19 @@ Real Codex smoke — отдельное ограниченное наблюде�
 Сначала выполните затронутые сценарии, затем полный integration gate на frozen
 candidate. Изменение source, schema, verifier или toolchain делает прежнюю
 приёмку неприменимой. Unknown/skipped/timeout не являются passed case.
+
+## Проверка профилей
+
+В полном пакете `python -B tools/qualify_profiles.py --dry-run --output-dir ../private/matrix`
+готовит шесть исходных задач в новом каталоге и проверяет, что исходные тесты падают.
+Лишь явный `--live` с новым каталогом разрешает скрипту обращаться к Codex через
+вход ChatGPT. Матрица содержит два одинаковых задания для каждого из трёх профилей.
+Предел составляет пять запусков на задание, включая ревью и исправления.
+Учитывайте прежние попытки при повторных испытаниях. При сбое серия прекращается.
+Проверяйте `summary.json`, соответствие заданий, отдельные сессии и `status.stdout`.
+В испытаниях применяется изолированное окружение Git. Для повторной проверки
+используйте функцию `environment()` из того же скрипта в каталоге исходников
+задания. Изменение настроек Git может изменить снимок при тех же байтах файлов.
 
 Для релиза используйте `tools/build_release.py` на чистом committed candidate;
 builder проверяет native identity и extracted distribution. Политика угроз:
