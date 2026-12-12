@@ -18,7 +18,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:2] == ["verify", "result"]:
         from .work_cli import dispatch
-        return dispatch(["status", "--verify-evidence", *argv[2:]])
+        return dispatch(["status", "--verify-evidence", *argv[2:]], require_current=True)
     if argv and argv[0] in {"mode", "usage", "impact", "task", "recipe", "next", "inspect", "explain", "review", "replay", "diff", "clean"}:
         from .core import HarnessError
         try:

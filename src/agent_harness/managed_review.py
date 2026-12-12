@@ -222,6 +222,26 @@ def _self_review(supervisor, run, candidate_digest, plan_digest, *, publish=Fals
     return digest(event)
 
 
+def _inline_checks(supervisor, run, candidate_digest):
+    """Project verified check facts into read-only sessions without widening filesystem access."""
+    from .core import read_json
+    from .runner import validate_artifacts
+    checks = []
+    for definition in supervisor.contract["acceptance"]:
+        if definition["kind"] != "command" or not definition["required"]:
+            continue
+        key = definition["id"]
+        result = read_json(run.attempt_dir() / "checks" / key / "result.json")
+        if (result["check_id"] != key or result["candidate_digest"] != candidate_digest
+                or result["status"] != "passed" or validate_artifacts(run, result)):
+            raise HarnessError("Stale reviewer evidence for " + key)
+        checks.append(dict(id=key, status=result["status"], exit_code=result["exit_code"],
+            expected_exit=result["expected_exit"], receipt=digest(result), artifacts=[
+                dict(bytes=item["size"], sha256=item["sha256"]) for item in result.get("artifacts", [])]))
+    return {"base_revision": supervisor.state["revision"], "candidate_digest": candidate_digest,
+            "verified_checks": checks, "artifacts_verified": True}
+
+
 def _review_plan(supervisor):
     path = supervisor.state["plan_path"]
     if path:
@@ -505,19 +525,27 @@ def review_candidate(supervisor, run, candidate):
             return None
         # This is a fresh session: the integrator's exact thread remains intact
         # for bounded repairs by the same combined-candidate owner.
+        from .model_profiles import review_profile
+        inline = bool(review_profile(supervisor) and not read_context)
+        evidence = _inline_checks(supervisor, run, candidate["digest"]) if inline else str(run.attempt_dir())
         prompt = compile_packet(supervisor, "HARNESS_FINAL_REVIEW\nReview the final frozen candidate read-only. "
             "Independently inspect every final code change, however small, including the last repair. "
             "Self-review your findings and evidence before returning the verdict. "
-            "Compare the ORIGINAL mission against all requirements, outputs, combined diff and raw evidence. "
+            "Compare the ORIGINAL mission against all requirements, outputs, combined diff and evidence. "
+            "Approval requires an empty findings array. "
             "Do not edit, spawn, change settings, commit or publish. Return only structured schema output. "
             "Use changes_requested for defects and blocked for missing evidence. Read every required part. "
             + ("Read raw evidence using only the exact read_context.files paths; directory scans are denied. "
-               "Use the supervisor check outputs without rerunning commands. Return one JSON object without code fences. " if read_context else ""), {
+               "Use the supervisor check outputs without rerunning commands. Return one JSON object without code fences. " if read_context else "")
+            + ("The supervisor has verified the check receipts and hashed the output artifacts. "
+               "The inline verified_checks and workspace files are the review inputs. Private logs are outside this sandbox. "
+               "Inspect the code and tests in this checkout, including untracked files. Do not request private logs. "
+               "Run read-only checks here if more evidence is needed. " if inline else ""), {
                 "goal": supervisor.contract["task"]["objective"], "task": supervisor.contract["task"],
                 "mission": supervisor.contract.get("mission"),
                 "plan": plan,
                 "acceptance": supervisor.contract["acceptance"], "candidate_digest": candidate["digest"],
-                "raw_evidence": str(run.attempt_dir()),
+                "verified_evidence" if inline else "raw_evidence": evidence,
                 **({"read_context": read_context} if read_context else {}),
                 "coverage": supervisor.plan_progress().get("requirements"),
                 "prior_reviewer_failure": prior_failure,

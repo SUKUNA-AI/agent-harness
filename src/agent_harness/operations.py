@@ -223,7 +223,8 @@ def _managed(run, action, since, against, offset):
         if generation == start:
             recording = True
     plan_digest = digest(plan) if plan else None
-    profiled = state["environment"]["model_profile"] in {"balanced", "quality", "economy"}
+    from .model_profiles import review_profile
+    profiled = bool(review_profile(SimpleNamespace(state=state)))
     self_ref = _automatic_check(store, state, contract, plan_digest) if profiled else None
     verdict = "unknown"
     if (plan_digest or contract["mode"] == "native") and (not profiled or self_ref):

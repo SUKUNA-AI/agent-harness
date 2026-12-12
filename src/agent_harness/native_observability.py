@@ -26,7 +26,7 @@ EVENT_HOOKS = ("PreModelRequest", "PostModelRequest", "SubagentStart", "Subagent
                "Stop", "PreCompact", "PostCompact", "SessionEnd")
 EVENTS = {"SessionStart", "ToolStart", "ToolEnd", *EVENT_HOOKS}
 MODEL = {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"}
-EFFORT = {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]}
+EFFORT = {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]}
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 COUNTERS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
 OUTCOMES = {"started", "completed", "failed", "cancelled", "unknown"}

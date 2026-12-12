@@ -131,12 +131,20 @@ def _strict_output(node):
 
 def _wire_options(adapter, options):
     route = getattr(adapter, "harness_route", None)
-    if not route or not options.get("output_schema"):
+    if not options.get("output_schema"):
+        return
+    from .codex_execution import CodexAdapter
+    from pathlib import Path
+    if not route and not isinstance(getattr(adapter, "adapter", adapter), CodexAdapter):
         return
     try:
-        schema = json.loads(read_regular_file(options["output_schema"], max_bytes=PACKET_BYTES))
+        source = Path(options["output_schema"])
+        schema = json.loads(read_regular_file(source, max_bytes=PACKET_BYTES))
+        if not route and "schema_version" not in schema.get("properties", {}):
+            return
         raw = json.dumps(_strict_output(schema), sort_keys=True, separators=(",", ":")).encode()
-        target = route[0] / "context" / ("codex-" + hashlib.sha256(raw).hexdigest() + ".schema.json")
+        directory = route[0] / "context" if route else source.parent
+        target = directory / ("codex-" + hashlib.sha256(raw).hexdigest() + ".schema.json")
         if not target.exists():
             try:
                 atomic_write(target, raw, exclusive=True)

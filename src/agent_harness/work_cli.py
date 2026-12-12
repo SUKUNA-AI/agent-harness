@@ -82,7 +82,7 @@ def _run_with_signals(supervisor, callback):
             signal.signal(sig, handler)
 
 
-def dispatch(argv):
+def dispatch(argv, *, require_current=False):
     if argv and argv[0] in {"ledger", "memory", "format-bench", "benchmark", "migrate"}:
         if argv[0] == "migrate":
             from .state_migration import dispatch as migration
@@ -192,6 +192,8 @@ def dispatch(argv):
                 supervisor.load()
                 result = supervisor.status(verify=args.verify_evidence or args.action == "report")
         _print(result, args.format)
+        if require_current:
+            return int(result["status"] != "ACCEPTED" or result.get("evidence_current") is not True)
         if args.action in {"start", "resume"}:
             return int(result["status"] != "ACCEPTED" or result.get("evidence_current") is False)
         return 0
