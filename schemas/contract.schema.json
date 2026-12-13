@@ -49,7 +49,25 @@
           "tool_versions": {"type": "object", "propertyNames": {"not": {"const": "executable"}}, "description": "Named version probes; executable is reserved for the command fingerprint.", "additionalProperties": {"$ref": "#/$defs/argv"}},
           "criteria": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/id"}},
           "assertions": {"type": "array", "items": {"type": "object", "required": ["regex"], "properties": {"stream": {"enum": ["stdout", "stderr", "combined"]}, "regex": {"type": "string"}, "min_matches": {"type": "integer", "minimum": 1}, "forbidden": {"type": "boolean"}}}},
-          "reports": {"type": "array", "items": {"type": "object", "required": ["path", "format"], "properties": {"path": {"type": "string"}, "format": {"enum": ["junit", "json"]}, "min_tests": {"type": "integer", "minimum": 1}, "max_skipped": {"type": "integer", "minimum": 0}, "required_cases": {"type": "array", "items": {"type": "string"}}, "equals": {"type": "object"}}}}
+          "reports": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "format"],
+              "properties": {
+                "path": {"type": "string", "minLength": 1},
+                "format": {"enum": ["junit", "json"]},
+                "min_tests": {"type": "integer", "minimum": 1},
+                "max_skipped": {"type": "integer", "minimum": 0},
+                "required_cases": {"type": "array", "items": {"type": "string"}},
+                "equals": {"type": "object", "maxProperties": 1000, "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1000}, "additionalProperties": true}
+              },
+              "if": {"properties": {"format": {"const": "junit"}}},
+              "then": {"properties": {"equals": false}},
+              "else": {"properties": {"min_tests": false, "max_skipped": false, "required_cases": false}},
+              "additionalProperties": false
+            }
+          }
         },
         "allOf": [
           {"if": {"properties": {"kind": {"const": "command"}}}, "then": {"required": ["argv", "timeout"]}, "else": {"required": ["criteria"]}}

@@ -90,6 +90,35 @@ def validate_equals(value):
         raise InputLimit("reports.equals exceeds byte limit")
 
 
+def validate_report_definition(definition):
+    """Keep criteria specific to the parser that will apply them."""
+    if not isinstance(definition, dict):
+        raise ValueError("report definition must be an object")
+    report_format = definition.get("format")
+    if report_format not in ("json", "junit"):
+        raise ValueError("unsupported report format")
+    criteria = {"equals"} if report_format == "json" else {"min_tests", "max_skipped", "required_cases"}
+    unknown = set(definition) - criteria - {"format", "path"}
+    if unknown:
+        raise ValueError(f"{report_format} report does not support fields: {', '.join(sorted(map(str, unknown)))}")
+    if "path" in definition and (not isinstance(definition["path"], str) or not definition["path"]):
+        raise ValueError("report path must be a nonempty string")
+    if report_format == "json":
+        validate_equals(definition.get("equals", {}))
+    else:
+        minimum, skipped = definition.get("min_tests", 1), definition.get("max_skipped", 0)
+        if type(minimum) is not int or minimum < 1 or type(skipped) is not int or skipped < 0:
+            raise ValueError("JUnit reports require a positive test minimum and nonnegative skip allowance")
+        cases = definition.get("required_cases", [])
+        if not isinstance(cases, list) or any(not isinstance(case, str) for case in cases):
+            raise ValueError("JUnit required_cases must be an array of regex strings")
+        try:
+            for case in cases:
+                re.compile(case)
+        except re.error as error:
+            raise ValueError("JUnit required_cases must contain valid regex patterns") from error
+
+
 def _json_bounds(value, depth=0, nodes=None):
     import math
     nodes = [0] if nodes is None else nodes
@@ -282,6 +311,13 @@ def validate(request, *, literals=False, timeout=None):
             check_deadline()
             definition = item["definition"]
             try:
+                validate_report_definition(definition)
+            except InputLimit:
+                raise
+            except ValueError as error:
+                errors.append(f"invalid report definition: {error}")
+                continue
+            try:
                 data = inputs.read(item["path"], max_bytes=REPORT_MAX_BYTES)
                 if len(data) > REPORT_MAX_BYTES:
                     raise InputLimit("report exceeds byte limit")
@@ -291,7 +327,6 @@ def validate(request, *, literals=False, timeout=None):
                     reports.append(report)
                 elif definition["format"] == "json":
                     value = _json_report(data)
-                    validate_equals(definition.get("equals", {}))
                     for key, expected in definition.get("equals", {}).items():
                         cursor = value
                         for segment in key.split("."):
@@ -301,8 +336,6 @@ def validate(request, *, literals=False, timeout=None):
                         if not json_equal(cursor, expected):
                             errors.append(f"report field mismatch: {key}")
                     reports.append({"format": "json", "verified_equals": definition.get("equals", {})})
-                else:
-                    errors.append("unsupported report format")
             except InputLimit:
                 raise
             except Exception as error:

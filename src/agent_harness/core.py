@@ -489,18 +489,17 @@ def validate_contract(contract):
                     re.compile(assertion["regex"])
                 except (KeyError, TypeError, re.error):
                     raise HarnessError("Output assertions require a valid regex")
-            for report in check.get("reports", []):
-                from .validation import validate_equals
+            reports = check.get("reports", [])
+            if not isinstance(reports, list):
+                raise HarnessError("Reports must be a list")
+            for report in reports:
+                from .validation import validate_report_definition
                 try:
-                    if set(report) - {"path", "format", "min_tests", "max_skipped", "required_cases", "equals"}:
-                        raise ValueError("unknown report field")
-                    validate_equals(report.get("equals", {}))
+                    validate_report_definition(report)
+                    if "path" not in report:
+                        raise ValueError("report path is required")
                 except ValueError as error:
                     raise HarnessError("Invalid report contract: " + str(error)) from error
-                if not report.get("path") or report.get("format") not in {"junit", "json"}:
-                    raise HarnessError("Reports require a path and supported format")
-                if report["format"] == "junit" and (not isinstance(report.get("min_tests", 1), int) or report.get("min_tests", 1) < 1 or not isinstance(report.get("max_skipped", 0), int) or report.get("max_skipped", 0) < 0):
-                    raise HarnessError("JUnit reports require at least one real case and nonnegative skip allowance")
         else:
             if not isinstance(check.get("criteria"), list) or not check["criteria"]:
                 raise HarnessError("Non-command checks require explicit criterion IDs")

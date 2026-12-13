@@ -253,6 +253,16 @@ def _result_path(run, state, check_id):
     return run.attempt_dir(state) / "checks" / check_id / "result.json"
 
 
+def check_receipt_snapshot(run, state, contract):
+    """Observe receipt bytes and absent checks without rehashing artifacts."""
+    receipts = {}
+    for check in contract["checks"]:
+        check_id = check["id"]
+        path = _result_path(run, state, check_id)
+        receipts[check_id] = file_hash(path) if path.is_file() else None
+    return receipts
+
+
 def _proof(path, base):
     path = Path(path).resolve()
     if not path.is_file():
@@ -842,14 +852,46 @@ def _check_evidence_errors(run, state, contract, candidate, toolchains, *, detai
             details.append({"check_id": check["id"], "errors": errors[first_error:]})
     return errors, receipts
 
-def accepted_evidence_errors(run: Run, verdict_digest, *, _ancestors=(), _evidence_validation=None):
-    """Revalidate existing evidence without running checks, a new gate or run mutations."""
-    if str(run.path) in _ancestors:
-        return ["accepted dependency cycle"]
-    try:
-        state = run.state()
+
+class _AcceptedEvidence:
+    """Verify one acceptance graph; cache only within this traversal."""
+
+    def __init__(self, ancestors=()):
+        self.ancestors = ancestors
+        self.active = set()
+        self.checked = {}
+        self.observed = {}
+
+    def check(self, run, verdict_digest, *, details=None):
+        from .dependency_commit import _identity
+
+        if str(run.path) in self.ancestors:
+            return ["accepted dependency cycle"]
+        try:
+            identity = _identity(run.path)
+            physical = identity[:2]
+            if physical in self.active:
+                return ["accepted dependency cycle"]
+            state = run.state()
+            generation = digest(state)
+        except (HarnessError, OSError, ValueError, KeyError, TypeError) as error:
+            return ["accepted evidence unavailable: " + str(error)]
+        key = (identity, verdict_digest, generation)
+        if key not in self.checked:
+            self.active.add(physical)
+            try:
+                self.checked[key] = self._validate(run, identity, state, generation, verdict_digest, details)
+            except (HarnessError, OSError, ValueError, KeyError, TypeError) as error:
+                self.checked[key] = ["accepted evidence unavailable: " + str(error)]
+            finally:
+                self.active.remove(physical)
+        return self.checked[key]
+
+    def _validate(self, run, identity, state, generation, verdict_digest, details):
         contract = run.contract(state)
         candidate = run.assert_current(state, contract)
+        observed = (run, contract, candidate["digest"], check_receipt_snapshot(run, state, contract))
+        self.observed.setdefault((identity, generation), observed)
         accepted = state.get("accepted")
         if not accepted or accepted.get("verdict_digest") != verdict_digest:
             return ["accepted verdict identity changed"]
@@ -870,7 +912,7 @@ def accepted_evidence_errors(run: Run, verdict_digest, *, _ancestors=(), _eviden
         toolchains = read_json(run.attempt_dir(state) / "toolchains.json")
         if digest(toolchains) != state.get("toolchain_digest"):
             errors.append("frozen toolchain integrity failed")
-        check_errors, receipts = _check_evidence_errors(run, state, contract, candidate, toolchains, details=_evidence_validation)
+        check_errors, receipts = _check_evidence_errors(run, state, contract, candidate, toolchains, details=details)
         errors.extend(check_errors)
         # Bind the complete receipt set, including optional results present at
         # acceptance. A never-run optional check contributes no receipt.
@@ -883,18 +925,36 @@ def accepted_evidence_errors(run: Run, verdict_digest, *, _ancestors=(), _eviden
         if [item.get("path") for item in accepted_shared] != shared_paths:
             errors.append("accepted shared scope receipts changed or missing")
         for dependency in contract.get("dependencies", []):
-            errors.extend(accepted_evidence_errors(Run(dependency["run_dir"]), dependency["verdict_digest"], _ancestors=(*_ancestors, str(run.path))))
+            errors.extend(self.check(Run(dependency["run_dir"]), dependency["verdict_digest"]))
         if any(o["status"] in {"planned", "unknown"} for o in state.get("operations", {}).values()):
             errors.append("unknown operation outcome")
-        if snapshot(contract)["digest"] != candidate["digest"] or run.state() != state:
-            errors.append("accepted inputs/state changed during read-only validation")
-        return errors
-    except (HarnessError, OSError, ValueError, KeyError, TypeError) as error:
-        return ["accepted evidence unavailable: " + str(error)]
+        # In a DAG a single failure can be reached through many paths.
+        return list(dict.fromkeys(errors))
+
+    def freshness_errors(self):
+        from .dependency_commit import _identity
+
+        for (identity, generation), (run, contract, source, receipts) in reversed(self.observed.items()):
+            try:
+                state = run.state()
+                if (_identity(run.path) != identity or digest(state) != generation
+                        or snapshot(contract)["digest"] != source
+                        or check_receipt_snapshot(run, state, contract) != receipts):
+                    return ["accepted inputs/state changed during read-only validation"]
+            except (HarnessError, OSError, ValueError, KeyError, TypeError) as error:
+                return ["accepted evidence unavailable: " + str(error)]
+        return []
+
+
+def accepted_evidence_errors(run: Run, verdict_digest, *, _ancestors=(), _evidence_validation=None):
+    """Revalidate existing evidence without running checks, a new gate or run mutations."""
+    verification = _AcceptedEvidence(_ancestors)
+    errors = verification.check(run, verdict_digest, details=_evidence_validation)
+    return errors + verification.freshness_errors()
 
 
 def gate(run: Run, *, actor="orchestrator"):
-    """Retry preparation only when a mutable dependency generation changed."""
+    """Retry preparation when dependency state or the check receipt set changes."""
     if actor != "orchestrator":
         raise HarnessError("Only the orchestrator accepts a result; owners submit ready_for_review")
     from .dependency_commit import DependencyChanged
@@ -910,15 +970,15 @@ def gate(run: Run, *, actor="orchestrator"):
             # Re-read the full closure and repeat expensive preparation on the
             # new inputs. Integrity, source and IO failures are never retried.
             if attempt == 2:
-                raise HarnessError("DEPENDENCY_RETRY_EXHAUSTED: dependency generations changed in all three preparations") from error
+                raise HarnessError("DEPENDENCY_RETRY_EXHAUSTED: dependency state or check receipts changed in all three preparations") from error
     raise AssertionError("unreachable bounded gate loop")
 
 
 def _gate_once(run: Run, *, actor, commit_deadline):
     from .dependency_commit import closure, commit_guard, vector
     observed = closure(run)
-    state = run.state()
-    contract = run.contract(state)
+    root = next(item for item in observed.values() if item["run"] is run)
+    state, contract = root["state"], root["contract"]
     candidate = run.assert_current(state, contract)
     toolchains = read_json(run.attempt_dir(state) / "toolchains.json")
     if digest(toolchains) != state.get("toolchain_digest"):
@@ -932,8 +992,9 @@ def _gate_once(run: Run, *, actor, commit_deadline):
     check_errors, check_receipts = _check_evidence_errors(run, state, contract, candidate, toolchains)
     errors.extend(check_errors)
     receipts.extend(check_receipts)
+    verification = _AcceptedEvidence()
     for dependency in contract.get("dependencies", []):
-        dependency_errors = accepted_evidence_errors(Run(dependency["run_dir"]), dependency["verdict_digest"])
+        dependency_errors = verification.check(Run(dependency["run_dir"]), dependency["verdict_digest"])
         errors.extend(f"dependency not accepted/current: {dependency['run_dir']}: {message}" for message in dependency_errors)
     unresolved = [key for key, value in state.get("operations", {}).items() if value["status"] in {"planned", "unknown"}]
     if unresolved:

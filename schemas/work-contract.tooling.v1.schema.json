@@ -171,7 +171,8 @@
               ],
               "properties": {
                 "path": {
-                  "type": "string"
+                  "type": "string",
+                  "minLength": 1
                 },
                 "format": {
                   "enum": [
@@ -204,6 +205,9 @@
                   "additionalProperties": true
                 }
               },
+              "if": {"properties": {"format": {"const": "junit"}}},
+              "then": {"properties": {"equals": false}},
+              "else": {"properties": {"min_tests": false, "max_skipped": false, "required_cases": false}},
               "additionalProperties": false
             }
           },
@@ -552,7 +556,8 @@
               ],
               "properties": {
                 "path": {
-                  "type": "string"
+                  "type": "string",
+                  "minLength": 1
                 },
                 "format": {
                   "enum": [
@@ -585,6 +590,9 @@
                   "additionalProperties": true
                 }
               },
+              "if": {"properties": {"format": {"const": "junit"}}},
+              "then": {"properties": {"equals": false}},
+              "else": {"properties": {"min_tests": false, "max_skipped": false, "required_cases": false}},
               "additionalProperties": false
             }
           },

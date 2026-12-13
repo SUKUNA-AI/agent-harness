@@ -19,7 +19,7 @@ MAX_NODES = 256
 
 
 class DependencyChanged(HarnessError):
-    """Only a changed mutable closure/generation permits a bounded retry."""
+    """A changed closure generation or new receipt permits a bounded retry."""
 
 
 def _identity(path):
@@ -30,7 +30,9 @@ def _identity(path):
 
 
 def closure(run):
-    """Pin complete mutable dependency generations before taking any locks."""
+    """Observe the closure's states and check receipts for comparison at commit."""
+    from .runner import check_receipt_snapshot
+
     nodes, visiting = {}, set()
     def visit(current, depth):
         if depth > MAX_DEPTH:
@@ -47,7 +49,8 @@ def closure(run):
         contract = current.contract(state)
         visiting.add(physical)
         nodes[physical] = {"run": current, "identity": identity, "state": state,
-            "state_digest": digest(state), "contract": contract}
+            "state_digest": digest(state), "contract": contract,
+            "check_receipts": check_receipt_snapshot(current, state, contract)}
         for dependency in contract.get("dependencies", []):
             if not isinstance(dependency.get("run_dir"), str) or not dependency.get("verdict_digest"):
                 raise HarnessError("unverifiable_dependency: immutable core input pin required")
@@ -107,6 +110,22 @@ def commit_guard(run, observed, *, timeout=30, allow_root_change=False):
         if (vector(actual, exclude=run) != vector(observed, exclude=run)
                 or not allow_root_change and vector(actual) != vector(observed)):
             raise DependencyChanged("DEPENDENCY_GENERATION_CHANGED: prepare acceptance again against current closure")
+        # A typed receipt is published under the workspace guard without
+        # editing state. Compare absences and receipt bytes while every guard
+        # is held, even when the root state is allowed to change.
+        root = _identity(run.path)[:2]
+        receipts_added = False
+        for key, item in actual.items():
+            earlier = observed[key]
+            if allow_root_change and key == root and item["state_digest"] != earlier["state_digest"]:
+                continue  # The caller rejects the changed root state.
+            previous, current = earlier["check_receipts"], item["check_receipts"]
+            if previous != current:
+                if any(sha is not None and sha != current.get(check_id) for check_id, sha in previous.items()):
+                    raise HarnessError("check receipt integrity changed during acceptance preparation")
+                receipts_added = True
+        if receipts_added:
+            raise DependencyChanged("CHECK_RECEIPTS_CHANGED: prepare acceptance again against current closure")
         for item in actual.values():
             current = item["run"]
             if _identity(current.path) != item["identity"]:
