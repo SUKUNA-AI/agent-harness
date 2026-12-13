@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -201,34 +202,52 @@ class Memory:
 
     def _records(self, kind, schema, *, optional=False):
         from .strict_yaml import loads
-        directory = safe_private(self.root / kind)
+        directory = self.root / kind
         rows, scanned_bytes, started = [], 0, time.monotonic()
         limits = self.scan_limits
         budget = getattr(self, "_optional_scan_budget", {"started": started, "records": 0, "bytes": 0}) if optional else {"started": started, "records": 0, "bytes": 0}
         examined = 0
         complete = True
-        for index, path in enumerate(directory.glob("*.yaml") if directory.exists() else ()):
-            if budget["records"] >= limits["max_records"] or index >= limits["max_inventory_entries"] or budget["bytes"] >= limits["max_bytes"] or (time.monotonic() - budget["started"]) * 1000 > limits["deadline_ms"]:
-                if not optional:
-                    raise HarnessError("Memory scan bound exceeded; rebuild requires narrowing")
-                complete = False
-                self.diagnostics.append({"kind": kind, "reason": "scan_bound", "complete": False})
-                break
-            budget["records"] += 1
+        try:
             try:
-                data = read_regular_file(safe_private(path), max_bytes=min(limits["max_record_bytes"], limits["max_bytes"] - budget["bytes"]))
-                scanned_bytes += len(data)
-                budget["bytes"] += len(data)
-                examined += 1
-                row = loads(data, schema)
-                if row["repository_identity"] != self.repository_identity or row["id"] != path.stem:
-                    raise HarnessError("Memory record binding mismatch")
-                rows.append(row)
-            except (OSError, ValueError, HarnessError):
-                if not optional:
-                    raise
-                complete = False
-                self.diagnostics.append({"kind": kind, "reason": "invalid_optional_record", "complete": False})
+                scan = os.scandir(safe_private(directory))
+            except FileNotFoundError:
+                scan = nullcontext(())
+            # Path.glob suppresses directory errors. Preserve the difference
+            # between an absent namespace and an inventory we could not read.
+            with scan as entries:
+                for index, entry in enumerate(entries):
+                    if (index >= limits["max_inventory_entries"] or budget["records"] >= limits["max_records"]
+                            or budget["bytes"] >= limits["max_bytes"]
+                            or (time.monotonic() - budget["started"]) * 1000 > limits["deadline_ms"]):
+                        if not optional:
+                            raise HarnessError("Memory scan bound exceeded; rebuild requires narrowing")
+                        complete = False
+                        self.diagnostics.append({"kind": kind, "reason": "scan_bound", "complete": False})
+                        break
+                    if not os.path.normcase(entry.name).endswith(".yaml"):
+                        continue
+                    budget["records"] += 1
+                    path = directory / entry.name
+                    try:
+                        data = read_regular_file(safe_private(path), max_bytes=min(limits["max_record_bytes"], limits["max_bytes"] - budget["bytes"]))
+                        scanned_bytes += len(data)
+                        budget["bytes"] += len(data)
+                        examined += 1
+                        row = loads(data, schema)
+                        if row["repository_identity"] != self.repository_identity or row["id"] != path.stem:
+                            raise HarnessError("Memory record binding mismatch")
+                        rows.append(row)
+                    except (OSError, ValueError, HarnessError):
+                        if not optional:
+                            raise
+                        complete = False
+                        self.diagnostics.append({"kind": kind, "reason": "invalid_optional_record", "complete": False})
+        except OSError:
+            if not optional:
+                raise
+            complete = False
+            self.diagnostics.append({"kind": kind, "reason": "inventory_unavailable", "complete": False})
         if optional:
             self.scan_metrics.append({"kind": kind, "records_examined": examined, "bytes_read": scanned_bytes,
                                       "complete": complete, "wall_ms": (time.monotonic() - started) * 1000})

@@ -1,7 +1,10 @@
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -34,6 +37,13 @@ class Memory181Tests(unittest.TestCase):
     def request(self, identifier, **fields):
         return native_session.session_packet(self.state, session=identifier, note="Reviewed sample", next_step="Continue", **fields)
 
+    def supersede(self, fact):
+        return self.memory.record_semantic({"schema_version": 1, "id": "superseding",
+            "repository_identity": self.current["repository_identity"], "document": "decisions", "claim": "Sample retired",
+            "source": "fixture", "actor": "test", "confidence": "hypothesis", "last_checked": now(),
+            "provenance": self.current, "validity_status": "valid", "relations": [],
+            "supersedes": typed_reference(self.current["repository_identity"], "fact", fact)})
+
     def test_incomplete_supersession_inventory_cannot_promote_or_replay(self):
         identifier = self.start()
         fact = self.memory.record_file_fact(self.root, "sample.py", record_id="sample-fact")
@@ -44,11 +54,7 @@ class Memory181Tests(unittest.TestCase):
         initial = self.request(identifier, operation_id="valid")
         self.assertEqual(self.request(identifier, operation_id="valid"), initial)
 
-        semantic = self.memory.record_semantic({"schema_version": 1, "id": "superseding",
-            "repository_identity": self.current["repository_identity"], "document": "decisions", "claim": "Sample retired",
-            "source": "fixture", "actor": "test", "confidence": "hypothesis", "last_checked": now(),
-            "provenance": self.current, "validity_status": "valid", "relations": [],
-            "supersedes": typed_reference(self.current["repository_identity"], "fact", fact)})
+        semantic = self.supersede(fact)
         path = self.memory.root / "semantic" / "superseding.yaml"
         original = path.read_bytes()
         complete = recall()
@@ -76,6 +82,60 @@ class Memory181Tests(unittest.TestCase):
         self.assertEqual(json.loads(native_session.packet_path(incomplete, "raw_pointer").read_bytes())["memory"]["verified_facts"], [])
         with self.assertRaisesRegex(HarnessError, "original context proof unavailable"):
             self.request(identifier, operation_id="incomplete")
+
+    def assert_unavailable_inventory_blocks_recall_and_replay(self, identifier):
+        partial = self.memory.recall("sample", self.current, optional=True)
+        self.assertEqual(partial["verified_facts"], [])
+        self.assertFalse(next(scan for scan in partial["scan_metrics"] if scan["kind"] == "semantic")["complete"])
+        self.assertIn({"kind": "semantic", "reason": "inventory_unavailable", "complete": False}, partial["diagnostics"])
+        with self.assertRaises(OSError):
+            self.memory.recall("sample", self.current)
+        with self.assertRaisesRegex(HarnessError, "context proof incomplete on replay"):
+            self.request(identifier, operation_id="valid")
+
+    def test_inventory_errors_opening_and_iterating_block_recall_and_replay(self):
+        identifier = self.start()
+        fact = self.memory.record_file_fact(self.root, "sample.py", record_id="sample-fact")
+        self.supersede(fact)
+        original = self.request(identifier, operation_id="valid")
+        directory = self.memory.root / "semantic"
+        scandir = os.scandir
+
+        @contextmanager
+        def partial_entries():
+            def failing_iterator():
+                yield SimpleNamespace(name="ignored.txt")
+                raise OSError("semantic inventory iteration failed")
+
+            yield failing_iterator()
+
+        for stage in ("open", "iterate"):
+            def failed_scan(path):
+                if path == directory or path == str(directory):
+                    if stage == "open":
+                        raise PermissionError("semantic inventory access denied")
+                    return partial_entries()
+                return scandir(path)
+
+            with self.subTest(stage=stage), patch("agent_harness.memory.os.scandir", side_effect=failed_scan):
+                self.assert_unavailable_inventory_blocks_recall_and_replay(identifier)
+        self.assertEqual(self.request(identifier, operation_id="valid"), original)
+
+    def test_file_in_place_of_memory_directory_blocks_recall_and_replay(self):
+        identifier = self.start()
+        fact = self.memory.record_file_fact(self.root, "sample.py", record_id="sample-fact")
+        self.supersede(fact)
+        original = self.request(identifier, operation_id="valid")
+        directory = self.memory.root / "semantic"
+        saved = directory.with_name("semantic-saved")
+        directory.rename(saved)
+        try:
+            directory.write_text("Wrong object type\n", encoding="utf-8")
+            self.assert_unavailable_inventory_blocks_recall_and_replay(identifier)
+        finally:
+            directory.unlink(missing_ok=True)
+            saved.rename(directory)
+        self.assertEqual(self.request(identifier, operation_id="valid"), original)
 
     def test_foreign_checkpoint_changed_during_commit_cannot_validate_stale_replay(self):
         owner, foreign = self.start(), self.start()
