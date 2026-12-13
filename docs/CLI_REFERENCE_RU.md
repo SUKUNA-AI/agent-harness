@@ -76,7 +76,7 @@ agent-harness clean --state-dir ../private --dry-run --report
 agent-harness clean --state-dir ../private --cache
 ```
 
-Контроллер удаляет только зарегистрированные временные файлы и восстанавливаемые данные своего каталога `cache/harness-v1` старше 30 дней либо сверх 512 МиБ. История, логи, исходники, результаты, резервные копии и базы индексов в эту очистку не входят. Индекс влияния можно удалить явно через `impact --clear-cache`.
+Контроллер удаляет только зарегистрированные временные файлы и восстанавливаемые данные своего каталога `cache/harness-v2` старше 30 дней либо сверх 512 МиБ. Блокировку файла `owner.guard` освобождает ОС при завершении процесса. Прежний каталог `cache/harness-v1` вместе с маркерами старых клиентов остаётся без изменений. История, логи, исходники, результаты, резервные копии и базы индексов в эту очистку не входят. Индекс влияния можно удалить явно через `impact --clear-cache`.
 
 ## Точки входа и формат
 
@@ -241,7 +241,7 @@ Timeout, отсутствующий binary и неподтверждённый c
 | `work start` | `--contract F`; `--cwd` default current directory; optional `--run-dir`, `--state-dir`, `--codex`, `--plan`, `--native-disabled-proof`, `--max-planning-rounds`, `--format text\|yaml\|json` |
 | `work status` | `--run-dir P`, optional `--summary`, `--verify-evidence`, `--format` |
 | `work report` | `--run-dir P`, `--format`; сверяет актуальность evidence |
-| `work watch` | `--run-dir P`; interval2s, timeout3600s, без model calls |
+| `work watch` | `--run-dir P`, `--interval 2`, `--timeout 3600` в секундах. Пауза ограничена оставшимся временем. Тайм-аут, `UNKNOWN_OUTCOME` и `RECOVERY_REQUIRED` дают код 1 |
 | `work resume` | `--run-dir P`; optional `--repair-journal`, `--new-attempt REASON`, `--codex`, `--plan F`, `--native-disabled-proof F`; original budgets сохраняются |
 | `work stop` | `--run-dir P`, optional `--reason`; durable request, exact owned process cancellation |
 
@@ -255,11 +255,19 @@ platform state path. Новый run по умолчанию получает UUI
 различает recorded status и актуальную приёмку; stale acceptance не считается
 accepted task в проверенном report.
 
+`work status --verify-evidence --format json` возвращает `verification`.
+`execution` описывает исполнение, `source_current` — актуальность исходников,
+`independent_review_required` и `independent_review_current` — необходимость и
+актуальность ревью. `null` означает отсутствие подтверждения.
+`required_checks_recorded_passed` описывает сохранённые результаты проверок.
+Для текущей приёмки нужны `status=ACCEPTED` и `evidence_current=true`.
+
 Contract: [work schema](../schemas/work-contract.schema.json). Defaults:
 max_attempts3 (initial edit включён), managed concurrency1, max_wall_seconds7200,
 turn_timeout_seconds1800, mode native, ledger inform. Default `memory`:
 contract v1 — `false`, contract v2 — `true`; явное значение сохраняется.
 В managed-контрактах указывайте `memory: true` и `ledger: inform` явно.
+Генератор `task` и `recipe` уже включает оба поля, что видно в `--dry-run`.
 Общий лимит — 12 managed sessions, из них одновременно не более 3 reviewer.
 Параллельность конкретного run задаёт contract. Max tokens проверяется по native
 reported usage на границах turns, не внутри скрытого model runtime.
@@ -355,6 +363,7 @@ handoff default 8192, диапазон 2048–65536 **UTF-8 bytes сериали
 JSON report `equals` сопоставляет dotted object paths с ожидаемыми JSON values.
 Boolean отличается от number на любой глубине; `1` и `1.0` считаются численно
 равными. JUnit defaults: `min_tests=1`, `max_skipped=0`, `required_cases=[]`.
+Поля JUnit в отчёте JSON и `equals` в JUnit отклоняются при проверке контракта.
 GoogleTest `status=notrun`/`result=suppressed` и явные skipped/disabled cases не
 закрывают required case; неизвестные execution status/result считаются ошибкой.
 Обычный JUnit без execution attributes поддерживается.

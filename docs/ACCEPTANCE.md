@@ -147,6 +147,10 @@ testcase должны реально пройти. Дубликаты остаю
 значения дают failure. Обычный JUnit без этих attributes остаётся допустимым.
 Разрешённый unrelated skip не закрывает skipped required case.
 
+Контракт отклоняет `equals` в JUnit и `min_tests`, `max_skipped`, `required_cases`
+в JSON до запуска команды. Для исторической схемы work v1 это проверяет
+нормализация контракта.
+
 Каждый raw JSON/XML report ограничен **2 MiB**; XML дополнительно ограничен depth
 **48** и **100000 nodes**. DTD/entity declarations запрещены до expansion.
 JSON reader также отвергает duplicate keys и non-finite numbers. Parsing/regex
@@ -210,6 +214,12 @@ source и dependencies, без запуска новых checks/gate. Optional c
 при gate, может отсутствовать. Optional result, вошедший в accepted verdict,
 не может исчезнуть, измениться или быть заменён другим без потери freshness.
 Новое optional evidence после приёмки также меняет accepted receipt set.
+
+Перед публикацией gate сверяет наличие и хеши квитанций корня и всех зависимостей
+под общими блокировками. При появлении новой квитанции до публикации требуется
+повторная оценка. Подмена проверенной квитанции прерывает приёмку.
+Общие зависимости с одинаковой привязкой вычисляются один раз за обход.
+Проверка истории повторно сверяет поколения в конце обхода.
 
 Проверяются и обязательные shared adapter receipts, а read-only validation не
 запускает adapter ещё раз. Принятые child dependencies должны иметь правильные

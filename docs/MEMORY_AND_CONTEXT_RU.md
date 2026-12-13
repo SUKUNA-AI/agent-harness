@@ -1,4 +1,4 @@
-# Ledger, память и контекст — 1.7.0
+# Ledger, память и контекст — 1.8.1
 
 [Supervisor](EXECUTION_SUPERVISOR_RU.md) · [CLI](CLI_REFERENCE_RU.md) · [Оценка](PERFORMANCE_EVAL_RU.md)
 
@@ -187,6 +187,11 @@ ranking; неподтверждённые идеи возвращаются от
 Semantic records создаются явным API; supervisor не выдумывает архитектурные
 решения из любого successful run.
 
+Если повреждённая или слишком большая запись мешает проверить отмену прежних
+фактов, `recall` отмечает неполноту и исключает такие факты из проверенных.
+Дочерний агент с явным идентификатором `root` получает собственную сессию.
+Ранее созданные однозначные идентификаторы продолжают читаться.
+
 ```text
 python tools/harness.py work memory show episode-ID --store /absolute/private/state/memory --repository-identity REPOSITORY_SHA256 --limit 4096
 python tools/harness.py work memory rebuild --store /absolute/private/state/memory --repository-identity REPOSITORY_SHA256
@@ -263,7 +268,8 @@ source/evidence freshness. Digest — SHA256 точных UTF-8 bytes цели; 
 возвращает `BUDGET_TOO_SMALL`; увеличьте `--max-bytes`. Значение 2048 — допустимая
 нижняя граница запроса, а не гарантия вместимости длинных целей и путей.
 
-Session публикация сохраняет immutable `generation-N-DIGEST.json` с metadata и
+Контрольная точка и ссылки на доказательства проходят проверку до создания
+маркера незавершённой публикации. Публикация сохраняет immutable `generation-N-DIGEST.json` с metadata и
 checkpoint, затем durable `pending-generation.json`, checkpoint mirror и
 committed head `session.json`. Head проверяет digest собственного checkpoint,
 его goal generation и immutable generation bytes. Прерывание после pending
@@ -279,6 +285,8 @@ scan не является input. Изменение или incomplete proof д�
 `STALE_OPERATION_REPLAY`, сохраняя исходный receipt. Для актуального контекста
 запросите новый handoff без старого operation ID. Старые receipts без полного
 proof остаются immutable history и не переиспользуются как текущий handoff.
+Проверка учитывает именно исходную чужую контрольную точку и привязанное
+событие Ledger. Если они изменились во время публикации, повтор отклоняется.
 Memory proof требует явного списка ровно трёх уникальных scan observers:
 `episodes`, `semantic`, `facts`, каждый с `complete=true`. Отсутствие, пустой
 список, duplicate/unknown group или malformed observer не доказывает полноту.
