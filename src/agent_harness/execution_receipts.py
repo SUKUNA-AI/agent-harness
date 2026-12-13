@@ -130,6 +130,9 @@ def validate_record(record, *, replay_schemas=None):
     validate(record, schema)
     required = (REQUIRED_PAYLOAD if record["schema_version"] == 1 else V2_PAYLOAD)[record["record_type"]]
     optional = {"error", "tool_artifacts"} if record["record_type"] == "completion" else set()
+    if (record["record_type"] == "completion" and record["schema_version"] == 1
+            and record["node_id"] == "@root" and record["payload"].get("outcome") == "unknown"):
+        optional.add("candidate_digest")
     if not required <= set(record["payload"]) or set(record["payload"]) - required - optional:
         raise HarnessError("Execution receipt payload fields do not match record type")
     if record["record_type"] in {"invocation_intent", "completion"} and record["invocation_id"] is None:
@@ -310,6 +313,15 @@ class ExecutionReceipts:
             "observable_tool_calls": result.get("observable_tool_calls", 0),
             "spawn_seconds": result.get("spawn_seconds"), "process_tree_stopped": result.get("process_tree_stopped"),
             "logs": logs, "error": str(result.get("error") or "")[:2048]}
+        if (intent["node_id"] == "@root" and self.supervisor.contract["schema_version"] == 1
+                and not self.supervisor.contract["task"]["read_only"] and value["payload"]["outcome"] == "unknown"
+                and value["payload"]["turn_started"] and cleanup is True):
+            # Still under the workspace lease. Never infer this snapshot later
+            # from a checkout that may have changed since the process exited.
+            try:
+                value["payload"]["candidate_digest"] = self.supervisor.provenance()["snapshot_id"]
+            except (HarnessError, OSError, ValueError):
+                pass  # Preserve the unknown completion without authorizing recovery.
         if result.get("catalog_artifacts") is not None:
             if not intent["capability_receipt_ref"]:
                 raise HarnessError("Unbound execution cannot publish tool catalog artifacts")

@@ -1,6 +1,7 @@
 """Regression cases for interrupted execution, explicit retries and publication."""
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import threading
@@ -58,6 +59,26 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(self.fixture.fake.with_suffix(".calls").exists())
         self.assertFalse(s.status(verify=True)["progress"]["complete"])
 
+    def test_edit_after_unknown_completion_cannot_be_attributed_to_the_worker(self):
+        t = self.fixture
+        t.fake.write_text(native.FAKE.replace("if mode!='managed':", "if mode not in ('managed','partial'):"))
+        s = t.create("partial")
+        self.assertEqual(s.start()["status"], "UNKNOWN_OUTCOME")
+        self.assertEqual((t.source / "calc.py").read_text(), "VALUE = 0\n")
+        (t.source / "calc.py").write_text("VALUE = 42\n")
+        result = Supervisor(s.path, adapter=t.adapter).resume()
+        self.assertEqual(result["status"], "UNKNOWN_OUTCOME")
+        self.assertEqual(t.calls(), ["exec"])
+
+    def test_unknown_completion_rejects_later_drift_even_if_checks_would_pass(self):
+        t = self.fixture
+        s = t.create("partial")
+        self.assertEqual(s.start()["status"], "UNKNOWN_OUTCOME")
+        (t.source / "calc.py").write_text("VALUE = 42  # edited later\n")
+        self.assertEqual(Supervisor(s.path, adapter=t.adapter).resume()["status"], "UNKNOWN_OUTCOME")
+        self.assertEqual(t.calls(), ["exec"])
+        self.assertFalse(s.status(verify=True)["progress"]["complete"])
+
     def test_recorded_acceptance_without_dispatch_is_stale(self):
         s = self.untouched("NEW")
         s.load()
@@ -98,6 +119,35 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(responses[0]["status"], "ACCEPTED")
         self.assertFalse((s.path / "cancel.yaml").exists())
+
+    def test_signal_during_acceptance_commit_cannot_publish_retroactive_cancel(self):
+        from agent_harness.work_cli import _run_with_signals
+        s = self.fixture.create()
+        append = s.store.append_event
+        observed = []
+        def interrupt(event, **kwargs):
+            if event.get("new_status") == "ACCEPTED":
+                signal.raise_signal(signal.SIGINT)
+                observed.append(s.state["status"])
+            return append(event, **kwargs)
+        with patch.object(s.store, "append_event", interrupt):
+            result = _run_with_signals(s, s.start)
+        self.assertEqual(observed, ["PASS"])
+        self.assertEqual(result["status"], "ACCEPTED")
+        self.assertFalse((s.path / "cancel.yaml").exists())
+
+    def test_signal_before_publication_cancels(self):
+        from agent_harness.work_cli import _run_with_signals
+        s = self.fixture.create()
+        gate = control.gate
+        def interrupt(run):
+            verdict = gate(run)
+            signal.raise_signal(signal.SIGINT)
+            return verdict
+        with patch.object(control, "gate", interrupt):
+            result = _run_with_signals(s, s.start)
+        self.assertEqual(result["status"], "CANCELLED")
+        self.assertTrue((s.path / "cancel.yaml").exists())
 
     def test_optional_missing_dependency_does_not_change_repair(self):
         t = self.fixture

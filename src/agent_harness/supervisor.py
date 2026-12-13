@@ -64,7 +64,16 @@ class Supervisor:
                     if "Resource busy" not in str(error) or time.monotonic() >= until:
                         raise
                     time.sleep(0.02)
-            yield
+            # A foreground signal runs on the lock holder's thread. Queue it
+            # until the same decision point that an external stop must await.
+            self._defer_signal = True
+            try:
+                yield
+            finally:
+                self._defer_signal = False
+                signum, self._queued_signal = self._queued_signal, None
+                if signum is not None:
+                    self.request_signal_cancel(signum)
 
     def _cancel_if_requested(self):
         if not (self.path / "cancel.yaml").exists():
@@ -75,9 +84,9 @@ class Supervisor:
         return True
 
     def request_signal_cancel(self, signum):
-        # A foreground signal can interrupt the same thread that holds the
-        # publication lock. Never block waiting for our own lock.
-        if not self.state or self.state["status"] not in TERMINAL:
+        if self._defer_signal:
+            self._queued_signal = signum
+        elif not self.state or self.state["status"] not in TERMINAL:
             self.store.write("cancel.yaml", {"schema_version": 1,
                 "reason": "foreground signal " + str(signum), "timestamp": now()}, CANCEL_SCHEMA)
 
@@ -110,6 +119,8 @@ class Supervisor:
         self.state_dir = canonical_directory(state_dir) if state_dir else self.path.parent.parent
         self._state_dir_explicit = state_dir is not None
         self.mutex = threading.RLock()
+        self._defer_signal = False
+        self._queued_signal = None
         self.state = None
         self.contract = None
         self.recovery_required = False
@@ -337,10 +348,11 @@ class Supervisor:
             return "completed"
         # Legacy native recovery can verify an actual edit after losing the
         # terminal stream. It cannot infer an answer to a read-only task.
+        before = roots[0]["payload"]["candidate_digest"]
         if (self.contract["schema_version"] == 1 and not self.contract["task"]["read_only"]
                 and payload["outcome"] == "unknown" and payload["turn_started"]
-                and payload["process_tree_stopped"] is True and state["candidate_digest"]
-                and state["candidate_digest"] != state["baseline_digest"]):
+                and payload["process_tree_stopped"] is True and before and state["candidate_digest"]
+                and payload.get("candidate_digest") == state["candidate_digest"] != before):
             return "reconciled_edit"
         return "unverified"
 
@@ -705,6 +717,8 @@ class Supervisor:
                         self._save("native tool configuration bound before invocation")
                     intent = self.receipts().intent("@integration" if self.contract["mode"] == "managed" else "@root",
                         "attempt-" + str(reservation['attempt']), checkout=self.state["cwd"], owner=slot.value["lease_id"],
+                        candidate_digest=(reservation["binding"]["source_snapshot_digest"]
+                                          if self.contract["mode"] == "native" and self.contract["schema_version"] == 1 else None),
                         invocation_id=reservation['invocation_id'], input_refs=(reservation['reservation_id'], digest(reservation['binding']),
                             *([tool_ref["digest"]] if tool_ref else [])), tool_provenance=tool_ref)
                     root_preparation.assert_dispatch(self, reservation, bound)
