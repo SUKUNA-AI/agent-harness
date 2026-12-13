@@ -1142,12 +1142,15 @@ class Supervisor:
             if new_attempt:
                 if pending is not None:
                     raise HarnessError("Explicit retry cannot retarget an unused bound root reservation")
-                if self.state["attempts_used"] >= self.state["max_attempts"] or self.remaining() <= 0:
+                if self.state["status"] == "NO_PROGRESS" and preparation_failure is None:
+                    from .managed_review import reopen_failed_reviewer
+                    self._reopen_review = reopen_failed_reviewer(self, accounting, new_attempt)
+                # The final reviewer has its own intent count. Rechecking an
+                # already completed integration does not admit a root writer.
+                if (self.remaining() <= 0 or (self._reopen_review is None
+                        and self.state["attempts_used"] >= self.state["max_attempts"])):
                     raise HarnessError("Explicit retry cannot enlarge original attempt/deadline budget")
                 if self.state['status'] == 'NO_PROGRESS':
-                    if preparation_failure is None:
-                        from .managed_review import reopen_failed_reviewer
-                        self._reopen_review = reopen_failed_reviewer(self, accounting, new_attempt)
                     if preparation_failure is None and not self._reopen_review and not self.state["current_failure"]:
                         if self.contract["mode"] != "managed" or not self.state["plan_path"]:
                             raise HarnessError("No current root failure or executable node for explicit retry")

@@ -81,6 +81,29 @@ class ReviewHistoryRegressions(unittest.TestCase):
         self.assertFalse(any(r["record_type"] in {"review", "coverage"} for r in supervisor.receipts().records()))
         self.assertIsNone(supervisor._core().state()["accepted"])
 
+    def test_explicit_last_review_does_not_consume_a_root_attempt(self):
+        def script(value):
+            value = review_failures(["same review failure"] * 2)(value)
+            return value.replace("if mode=='permission':", """if mode=='managed':
+ counter=pathlib.Path(__file__).with_suffix('.integration')
+ count=int(counter.read_text()) if counter.exists() else 0
+ counter.write_text(str(count+1))
+ if count<2:event('turn.failed',error={'message':'integration failure '+str(count)});raise SystemExit(1)
+if mode=='permission':""")
+        supervisor, fake = self.fixture(script_edit=script, attempts=3,
+                                        wall_seconds=verified_fixture.TWO_PHASE_WALL_SECONDS)
+        deadline = supervisor.state["deadline"]
+        self.assertEqual(supervisor.start()["status"], "NO_PROGRESS")
+        self.assertEqual(supervisor.state["attempts_used"], 3)
+        self.assertEqual(fake.with_suffix(".reviews").read_text(), "2")
+        resumed = Supervisor(supervisor.path, adapter=supervisor.adapter)
+        result = resumed.resume(new_attempt="Review service restored")
+        self.assertEqual(result["status"], "ACCEPTED", result["reason"])
+        self.assertEqual(resumed.state["deadline"], deadline)
+        self.assertEqual(resumed.state["attempts_used"], 3)
+        self.assertEqual(fake.with_suffix(".integration").read_text(), "3")
+        self.assertEqual(fake.with_suffix(".reviews").read_text(), "3")
+
     def crash_at(self, boundary, *, failures=(), wall_seconds=verified_fixture.VERIFIED_FLOW_WALL_SECONDS):
         supervisor, fake = self.fixture(script_edit=review_failures(list(failures)), wall_seconds=wall_seconds)
         publish = ExecutionReceipts.publish
