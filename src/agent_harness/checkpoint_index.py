@@ -239,14 +239,15 @@ class CheckpointIndex:
         metrics = {"records_examined": 0, "source_bytes_read": 0, "index_bytes_read": 0,
                    "inventory_entries_examined": 0, "index_hit": False}
         diagnostics, selected, cache = [], [], {}
+        excluded_name = exclude_session + ".yaml" if exclude_session is not None else None
         with observer_lock(self.root / ".lock", purpose="checkpoint index selection", timeout=self.limits["deadline_ms"] / 1000):
             inventory, complete = self._inventory(deadline, metrics)
             # A complete inventory containing only the excluded checkpoint
             # establishes that there is no foreign context to rank or read.
-            if (complete and exclude_session is not None and cursor is None and not rebuild
-                    and inventory.keys() == {exclude_session + ".yaml"}):
+            if complete and cursor is None and not rebuild and inventory.keys() == {excluded_name}:
                 metrics.update(inventory_complete=True, scan_complete=True, selection_scope="all_foreign_records",
                                index_generation=None, invalid_records=0, next_cursor=None, terminal_diagnostic=None,
+                               foreign_inventory_digest=digest({"inventory": {}, "limits": self.limits}),
                                wall_ms=(time.monotonic() - start) * 1000, cpu_ms=(time.process_time() - cpu) * 1000)
                 return selected, diagnostics, metrics
             prior = self._load_index(metrics)
@@ -285,7 +286,9 @@ class CheckpointIndex:
                 diagnostics.append({"reason": "invalid_foreign_checkpoint", "count": index["invalid_records"]})
             if not index["scan_complete"]:
                 diagnostics.append({"reason": "foreign_scan_bound", "complete": False})
+            foreign_inventory = {name: stamp for name, stamp in index["inventory"].items() if name != excluded_name}
             metrics.update(inventory_complete=index["inventory_complete"], scan_complete=index["scan_complete"],
+                           foreign_inventory_digest=digest({"inventory": foreign_inventory, "limits": self.limits}),
                            selection_scope="all_indexed_records" if index["scan_complete"] else "bounded_scanned_records",
                            index_generation=index["generation"], invalid_records=index["invalid_records"],
                            next_cursor=({"generation": index["generation"], "inventory": index["inventory_digest"],

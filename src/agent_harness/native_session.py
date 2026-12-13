@@ -204,14 +204,8 @@ def previous_checkpoints(memory, current, session, *, with_metrics=False):
     return (records, diagnostics, metrics) if with_metrics else (records, diagnostics)
 
 
-def replay_context(memory, ledger, current, session, goal, own, own_path):
-    """A cached handoff needs current source AND current mutable observations.
-
-    Store the post-commit projection, including our own new ledger event, so a
-    same-input retransmission is stable. Timing measurements are not inputs.
-    Incomplete optional scans cannot prove equivalence for reuse.
-    """
-    recall = memory.recall(goal, current, top_k=3, max_bytes=4096, optional=True)
+def replay_context(recall, inform, foreign, diagnostics, metrics, own, own_observation):
+    """Bind the observations used by the handoff and the expected own checkpoint."""
     scans = recall.get("scan_metrics")
     expected_kinds = {"episodes", "semantic", "facts"}
     complete = (isinstance(scans, list) and len(scans) == len(expected_kinds)
@@ -220,11 +214,10 @@ def replay_context(memory, ledger, current, session, goal, own, own_path):
     if complete:
         complete = {metric["kind"] for metric in scans} == expected_kinds
     recall = {key: value for key, value in recall.items() if key != "scan_metrics"}
-    foreign, diagnostics, metrics = previous_checkpoints(memory, current, session, with_metrics=True)
-    complete = complete and metrics.get("scan_complete") is True
-    return {"memory": recall, "ledger": ledger.inform(current, max_bytes=4096),
-        "foreign": foreign, "diagnostics": diagnostics,
-        "own": checkpoint_observation(memory, own, own_path, current), "complete": complete}
+    inventory = metrics.get("foreign_inventory_digest")
+    complete = complete and metrics.get("scan_complete") is True and inventory is not None and not diagnostics
+    return {"memory": recall, "ledger": inform, "foreign": foreign, "foreign_inventory": inventory,
+        "own_digest": digest(own), "own_observation": own_observation, "complete": complete}
 
 
 def session_packet(state, *, root=None, goal=None, session=None, note=None,
@@ -246,6 +239,7 @@ def session_packet(state, *, root=None, goal=None, session=None, note=None,
     receipt = None
     if evidence is not None:
         path = safe_private(Path(evidence).absolute())
+        checked_text(str(path), "evidence path", SHORT["maxLength"])
         receipt = {"id": "evidence-" + digest(str(path))[:24], "path": str(path), "sha256": hashlib.sha256(read_regular_file(path)).hexdigest()}
     state = safe_private(Path(state)).resolve()
     session = session or "native-" + uuid.uuid4().hex
@@ -351,9 +345,14 @@ def session_packet(state, *, root=None, goal=None, session=None, note=None,
             # The Python API has the same complete transport bound as the CLI.
             json_bytes(packet_envelope(packet), max_bytes=max_bytes)
             references = [ref for ref in operation.get("input_refs", []) if ref["kind"] == "context_replay"]
-            if len(references) != 1:
+            ledger_events = [ref for ref in operation.get("input_refs", []) if ref["kind"] == "ledger_event"]
+            if len(references) != 1 or len(ledger_events) != 1:
                 raise HarnessError("STALE_OPERATION_REPLAY: original context proof unavailable; request a fresh handoff")
-            context = replay_context(memory, ledger, current, session, goal, row, own_checkpoint)
+            recall = memory.recall(goal, current, top_k=3, max_bytes=4096, optional=True)
+            inform = ledger.inform(current, max_bytes=4096, exclude_event=ledger_events[0])
+            foreign, diagnostics, checkpoint_metrics = previous_checkpoints(memory, current, session, with_metrics=True)
+            context = replay_context(recall, inform, foreign, diagnostics, checkpoint_metrics, row,
+                                     checkpoint_observation(memory, row, own_checkpoint, current))
             if not context["complete"]:
                 raise HarnessError("STALE_OPERATION_REPLAY: context proof incomplete on replay; request a fresh handoff")
             if references[0]["content_digest"] != digest(context):
@@ -393,6 +392,13 @@ def session_packet(state, *, root=None, goal=None, session=None, note=None,
                 "session_id": session, "attempts_used": 0,
                 "tokens_reported": None, "updated_at": now(), "provenance": current}
         committed_checkpoint = pending_checkpoint if pending_checkpoint is not None else row
+        if pending_checkpoint is not None:
+            memory.validate_short_term(pending_checkpoint)
+        if operation_path:
+            # Use these very reads for the proof. A later scan could attest
+            # another session's updates that the handoff did not observe.
+            context = replay_context(recall, inform, foreign, diagnostics, checkpoint_metrics, committed_checkpoint,
+                                     checkpoint_observation(memory, committed_checkpoint, own_checkpoint, current))
         goal_digest = hashlib.sha256(goal.encode("utf-8")).hexdigest()
         metadata.update(checkpoint_digest=digest(committed_checkpoint), goal_digest=goal_digest)
         raw_path = directory / ("retrieval-" + uuid.uuid4().hex + ".json")
@@ -468,12 +474,12 @@ def session_packet(state, *, root=None, goal=None, session=None, note=None,
             "constraints": "Memory true; Ledger inform; no model calls; observations are not authority"},
             current, actor="native-session-adapter")
         if operation_path:
-            context = replay_context(memory, ledger, current, session, goal, committed_checkpoint, own_checkpoint)
             references = [{"kind": "checkpoint_request", "id": operation_id, "content_digest": request_digest, "scope": "session"},
                           input_ref("source", current["snapshot_id"], current, "project"),
                           input_ref("goal", str(generation), {"goal": goal, "generation": generation}, "session")]
             if context["complete"]:
                 references.append(input_ref("context_replay", session, context, "session"))
+                references.append(input_ref("ledger_event", event["event_id"], event, "session"))
             operation = {"schema_version": 2, "record_type": "native_checkpoint_operation", "operation_id": operation_id,
                 "committed": True, "request_digest": request_digest, "packet_path": str(packet_path), "packet_digest": digest(packet),
                 **envelope(record_id="checkpoint-operation-" + digest(operation_id)[:32],
@@ -515,9 +521,18 @@ def hook_packet(state, event, *, max_bytes=4096):
                   and ("agent_type" not in event or event["agent_type"] == "root"))
     if not agent and not root_scope:
         raise HarnessError("AMBIGUOUS_AGENT_IDENTITY: unbound hook cannot update root checkpoint")
-    key = hashlib.sha256((identifier + "\0" + (agent or "root") + "\0" + str(root)).encode()).hexdigest()[:32]
-    session_id = "native-" + key
-    exists = (Path(state) / "native-sessions" / session_id / "session.json").exists()
+    legacy_key = hashlib.sha256((identifier + "\0" + (agent or "root") + "\0" + str(root)).encode()).hexdigest()
+    session_id = "native-" + legacy_key[:32]
+    sessions = Path(state) / "native-sessions"
+    if agent is not None:
+        # A legacy key for an explicit "root" could belong to the no-agent
+        # session, so only unambiguous old child keys can be resumed.
+        key = digest({"namespace": "explicit_agent", "session": identifier, "agent": agent, "root": str(root)})
+        tagged_id = "native-" + key[:32]
+        if (agent == "root" or (sessions / tagged_id / "session.json").exists()
+                or not (sessions / session_id / "session.json").exists()):
+            session_id = tagged_id
+    exists = (sessions / session_id / "session.json").exists()
     return session_packet(state, root=root, goal=None if exists else HOOK_GOAL, session=session_id,
                           lifecycle_source=event["source"], max_bytes=max_bytes)
 

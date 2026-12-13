@@ -112,8 +112,8 @@ class Memory:
         if not self.enabled:
             raise HarnessError("Repository memory is opt-in; enable it explicitly")
 
-    def _record(self, record, schema, directory, *, mutable=False):
-        from .strict_yaml import dump, validate
+    def _validate_record(self, record, schema):
+        from .strict_yaml import validate
         self._require()
         value = sanitized(dict(record))
         if value.get("repository_identity") != self.repository_identity or value.get("provenance", {}).get("repository_identity") != self.repository_identity:
@@ -122,6 +122,11 @@ class Memory:
         for name in value["provenance"]["files"]:
             if not isinstance(name, str) or name.startswith("/") or "\\" in name or ":" in name or any(p in {"", ".", ".."} for p in name.split("/")):
                 raise HarnessError("Memory provenance needs safe relative paths")
+        return value
+
+    def _record(self, record, schema, directory, *, mutable=False):
+        from .strict_yaml import dump
+        value = self._validate_record(record, schema)
         target = safe_private(self.root / directory, create=True)
         from .native_observability import observer_lock
         # The scan deadline bounds the optional derived index, not admission
@@ -146,6 +151,9 @@ class Memory:
             else:
                 self.rebuild_index(locked=True)
         return value
+
+    def validate_short_term(self, record):
+        return self._validate_record(record, SHORT_SCHEMA)
 
     def update_short_term(self, record):
         return self._record(record, SHORT_SCHEMA, "short_term", mutable=True)
@@ -219,7 +227,8 @@ class Memory:
             except (OSError, ValueError, HarnessError):
                 if not optional:
                     raise
-                self.diagnostics.append({"kind": kind, "reason": "invalid_optional_record"})
+                complete = False
+                self.diagnostics.append({"kind": kind, "reason": "invalid_optional_record", "complete": False})
         if optional:
             self.scan_metrics.append({"kind": kind, "records_examined": examined, "bytes_read": scanned_bytes,
                                       "complete": complete, "wall_ms": (time.monotonic() - started) * 1000})
@@ -313,6 +322,7 @@ class Memory:
         self._optional_scan_budget = {"started": time.monotonic(), "records": 0, "bytes": 0}
         records = (self._records("episodes", EPISODE_SCHEMA, optional=optional) + self._records("semantic", SEMANTIC_SCHEMA, optional=optional)
                    + self._records("facts", FACT_SCHEMA, optional=optional))
+        supersession_complete = all(metric["complete"] for metric in self.scan_metrics)
         counts = {}
         for row in records:
             counts[row["id"]] = counts.get(row["id"], 0) + 1
@@ -349,6 +359,9 @@ class Memory:
             evidence_validity = self.evidence_status(row,
                 verify_source=current.get("binding_kind") != "bounded_context") if row.get("evidence_refs") else "unknown"
             if row.get("claim_kind") == "check_result" and evidence_validity != "current":
+                status = "needs_revalidation"
+            if (status == "valid" and not supersession_complete
+                    and (narrow or row.get("verification_rule") == "check_completion_v1")):
                 status = "needs_revalidation"
             terms = set(re.findall(r"\w+", " ".join(str(row.get(k, "")) for k in ("problem_signature", "category", "tags", "claim", "context", "closure")).casefold()))
             score = len(words & terms) + (10 if query == row.get("problem_signature") else 0)

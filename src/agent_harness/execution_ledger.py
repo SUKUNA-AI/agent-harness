@@ -494,9 +494,16 @@ class Ledger:
             state = "needs_revalidation"
         return state
 
-    def inform(self, current, *, max_bytes=8192):
+    def inform(self, current, *, max_bytes=8192, exclude_event=None):
         from .context_reducer import reduce
         rows = self._records()
+        if exclude_event is not None:
+            # Reconstruct the original view only after checking the exact event
+            # appended by the operation. Read both from the same ledger scan.
+            event = next((row for row in rows if row["event_id"] == exclude_event["id"]), None)
+            if event is None or digest(event) != exclude_event["content_digest"]:
+                raise HarnessError("STALE_OPERATION_REPLAY: context proof ledger event changed or unavailable")
+            rows = [row for row in rows if row["event_id"] != event["event_id"]]
         superseded = {row["payload"].get("supersedes") for row in rows}
         facts, failures, examined, stale = [], [], [], []
         for row in rows:

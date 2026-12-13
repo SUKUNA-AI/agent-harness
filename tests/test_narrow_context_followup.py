@@ -280,8 +280,12 @@ class NarrowContextFollowup(unittest.TestCase):
         self.assertIsNone(operation["task_id"])
         self.assertEqual(operation["input_refs"][0]["content_digest"], operation["request_digest"])
         self.assertEqual({ref["kind"] for ref in operation["input_refs"]},
-                         {"checkpoint_request", "source", "goal", "context_replay"})
-        self.assertEqual(len(operation["input_refs"]), 4)
+                         {"checkpoint_request", "source", "goal", "context_replay", "ledger_event"})
+        self.assertEqual(len(operation["input_refs"]), 5)
+        reference = next(ref for ref in operation["input_refs"] if ref["kind"] == "ledger_event")
+        event = load(path.parent / "ledger" / "events" / (reference["id"] + ".yaml"))
+        self.assertEqual(reference["content_digest"], digest(event))
+        self.assertEqual(event["payload"]["reason"], "Checked")
         with self.assertRaises(ValueError):
             validate(operation, OPERATION_V1_SCHEMA)
         dump(path, {**operation, "schema_version": 99})
