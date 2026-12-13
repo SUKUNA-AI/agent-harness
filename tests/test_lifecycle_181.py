@@ -201,3 +201,28 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(recovered.state["deadline"], original_deadline)
         self.assertEqual(recovered.store.read("agents/left.yaml")["attempts_used"], 3)
         self.assertEqual(recovered.store.read("agents/right.yaml")["attempts_used"], 1)
+
+    def test_explicit_reviewer_retry_is_bound_to_the_failed_candidate(self):
+        t = verified.VerifiedFlowTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        marker = "if 'HARNESS_FINAL_REVIEW' in prompt:\n"
+        fail = " event('turn.failed',error={'message':'unchanged reviewer failure'});raise SystemExit(1)\n"
+        s, fake = t.fixture(script_edit=lambda script: script.replace(marker, marker + fail))
+        self.assertEqual(s.start()["status"], "NO_PROGRESS")
+        original = s.state["attempts_used"], s.state["deadline"]
+        calls = fake.with_suffix(".calls")
+        before = calls.read_text().splitlines()
+        fake.write_text(fake.read_text().replace(marker + fail, marker))
+        target = Path(s.state["cwd"]) / "left.py"
+        data = target.read_bytes()
+        target.write_bytes(data + b"# later change\n")
+        with self.assertRaises(HarnessError):
+            Supervisor(s.path, adapter=s.adapter).resume(new_attempt="Verify again")
+        self.assertEqual(calls.read_text().splitlines(), before)
+        target.write_bytes(data)
+        resumed = Supervisor(s.path, adapter=s.adapter)
+        result = resumed.resume(new_attempt="Verify after restoring the local review service")
+        self.assertEqual(result["status"], "ACCEPTED", result["reason"])
+        self.assertEqual((resumed.state["attempts_used"], resumed.state["deadline"]), original)
+        self.assertEqual(len(calls.read_text().splitlines()), len(before) + 1)

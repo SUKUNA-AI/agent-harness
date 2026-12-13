@@ -415,6 +415,46 @@ def _record_errors(records, record, *, strict=False, supervisor=None):
         return ["final-review artifact unavailable"]
 
 
+def reopen_failed_reviewer(supervisor, accounting, hypothesis):
+    """Bind one explicit retry to the last two stopped reviews of this candidate."""
+    from .failure_policy import classify
+    intents = list(accounting["intents"].values())
+    if not intents or intents[-1]["node_id"] != "@review":
+        return None
+    latest = accounting["completions"].get(intents[-1]["invocation_id"])
+    if latest and latest["payload"]["outcome"] == "completed":
+        return None  # A changes_requested verdict belongs to root repair.
+    state = supervisor.state
+    reviews = [row for row in intents if row["node_id"] == "@review"]
+    if not (supervisor.needs_review and state["core_run"] and state["candidate_digest"]
+            and 2 <= len(reviews) < state["max_attempts"]):
+        raise HarnessError("Explicit reviewer retry needs a frozen candidate and remaining review budget")
+    run = supervisor._core()
+    candidate = run.assert_current(run.state(), run.contract())["digest"]
+    _, plan_digest = _review_plan(supervisor)
+    self_ref = _self_review(supervisor, run, candidate, plan_digest)
+    binding = _review_binding(supervisor)
+    signatures = set()
+    for intent in reviews[-2:]:
+        record = accounting["completions"].get(intent["invocation_id"])
+        if (not record or candidate != state["candidate_digest"] or intent["plan_digest"] != plan_digest
+                or intent["payload"]["candidate_digest"] != candidate
+                or intent["payload"]["contract_digest"] != state["contract_digest"]
+                or intent["payload"].get("review_binding") != binding
+                or self_ref and self_ref not in intent["input_refs"]
+                or post_invocation_guard(intent, record, accounting, supervisor=supervisor) != "failed"
+                or record["payload"]["dispatch_state"] != "finished_observed"):
+            raise HarnessError("Explicit review retry lacks exact failed invocations for the current candidate")
+        failure = classify(supervisor.receipts().result(record))
+        if not failure["repairable"]:
+            raise HarnessError("Final reviewer failure is not repairable")
+        signatures.add(failure["signature"])
+    if len(signatures) != 1:
+        raise HarnessError("Final reviewer failure signatures differ")
+    from .runner import redact
+    return reviews[-1]["invocation_id"], redact(hypothesis)[:2048]
+
+
 def review_candidate(supervisor, run, candidate):
     receipts = supervisor.receipts()
     accounting = receipts.reconcile_usage()
@@ -475,7 +515,11 @@ def review_candidate(supervisor, run, candidate):
                 for c in matching_completions[:-1]])
             decision = repair_decision(failure_history, prior_failure, candidate["digest"],
                 attempts=len(all_intents), max_attempts=supervisor.state["max_attempts"])
-            if decision["action"] != "repair":
+            retry = getattr(supervisor, "_reopen_review", None)
+            if retry and retry[0] == last["invocation_id"] and decision["status"] == "NO_PROGRESS":
+                prior_failure = dict(prior_failure, hypothesis=retry[1])
+                supervisor._reopen_review = None
+            elif decision["action"] != "repair":
                 if decision["status"] == "NO_PROGRESS":
                     supervisor.transition("FAILED_REPAIRABLE", "Repeated known reviewer failure without new progress")
                 supervisor.transition(decision["status"], "Known reviewer failure: " + decision["reason"])

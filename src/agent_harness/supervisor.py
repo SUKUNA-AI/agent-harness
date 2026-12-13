@@ -1087,6 +1087,7 @@ class Supervisor:
             raise HarnessError("Explicit retry requires a nonempty authorized hypothesis")
         self._explicit_tool_retry = new_attempt is not None
         self._reopen_node = None
+        self._reopen_review = None
         with self.store.lease("explicit foreground recovery"):
             if repair_journal:
                 self.store.repair_torn_tail()
@@ -1144,12 +1145,15 @@ class Supervisor:
                 if self.state["attempts_used"] >= self.state["max_attempts"] or self.remaining() <= 0:
                     raise HarnessError("Explicit retry cannot enlarge original attempt/deadline budget")
                 if self.state['status'] == 'NO_PROGRESS':
-                    if preparation_failure is None and not self.state["current_failure"]:
+                    if preparation_failure is None:
+                        from .managed_review import reopen_failed_reviewer
+                        self._reopen_review = reopen_failed_reviewer(self, accounting, new_attempt)
+                    if preparation_failure is None and not self._reopen_review and not self.state["current_failure"]:
                         if self.contract["mode"] != "managed" or not self.state["plan_path"]:
                             raise HarnessError("No current root failure or executable node for explicit retry")
                         from .managed_execution import reopen_failed_node
                         self._reopen_node = reopen_failed_node(self, accounting, new_attempt)
-                    elif preparation_failure is None:
+                    elif preparation_failure is None and not self._reopen_review:
                         from .failure_policy import PreparationFailure
                         subject,_ = root_preparation.binding(self,'repair',include_hypothesis=False)
                         proof = dict(failure_signature=self.state['current_failure']['signature'],
@@ -1158,7 +1162,7 @@ class Supervisor:
                             raise HarnessError('Explicit no-progress reopening lacks original unchanged-failure proof')
                         root_preparation.handle_failure(self,PreparationFailure('NO_PROGRESS','core_prepare',
                             self.state['current_failure']['detail'],proof=proof))
-                    committed_root_repair = self._reopen_node is None
+                    committed_root_repair = self._reopen_node is None and self._reopen_review is None
                 root_preparation.reconcile_failure(self, new_attempt=new_attempt)
                 # This is an explicit new attempt, not automatic resurrection.
                 self.state["status"] = "RECOVERY_REQUIRED"
