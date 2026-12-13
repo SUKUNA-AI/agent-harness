@@ -1,4 +1,4 @@
-# Приёмка и виды доказательств — 1.8.0
+# Приёмка и виды доказательств — 1.8.1
 
 Supervisor применяет тот же gate после завершения model edit phase. Required
 criteria проходят независимо от model exit/status; optional failure остаётся

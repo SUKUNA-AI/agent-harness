@@ -1,6 +1,6 @@
 # Необязательный локальный MCP: статус запусков
 
-Контракт **1.8.0** описан в
+Контракт **1.8.1** описан в
 [mcp_server.py](../src/agent_harness/mcp_server.py) и
 [SDK smoke](../tools/check_mcp.py). Это read-only stdio server для **одного явно
 выбранного private run store**. Основные install, snapshots, RepoMap и code/LSP

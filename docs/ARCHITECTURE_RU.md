@@ -1,4 +1,4 @@
-# Архитектура Native Agent Harness 1.8.0
+# Архитектура Native Agent Harness 1.8.1
 
 [Индекс](INDEX.md) · [README](../README.md) · [CLI](CLI_REFERENCE_RU.md)
 

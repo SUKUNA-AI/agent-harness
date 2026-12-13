@@ -1,6 +1,6 @@
 # Конфигурация Codex и контракт установщика
 
-Справочник исходников **1.8.0**. [Изменения](RELEASE_NOTES_NEXT.md) перечислены отдельно. Изменения harness
+Справочник исходников **1.8.1**. [Изменения](RELEASE_NOTES_NEXT.md) перечислены отдельно. Изменения harness
 определяет [installation.py](../src/agent_harness/installation.py), инвентаризацию
 источников — [diagnostics.py](../src/agent_harness/diagnostics.py).
 Синтаксис и runtime-приоритеты клиента сверяются с

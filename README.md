@@ -2,7 +2,7 @@
 
 Локальный комплект для Codex помогает подобрать контекст и проверки, выполнить задачу, получить независимое ревью и продолжить прерванную работу. Для запуска используется авторизованный клиент Codex. Дополнительный сервер или ключ API не требуется.
 
-**Версия исходников 1.8.0.** [Установка](SETUP_RU.md) · [Режимы и примеры](docs/CLI_REFERENCE_RU.md) · [Документация](docs/INDEX.md) · [История 1.7.0](docs/RELEASE_NOTES_1.7.0.md)
+**Версия исходников 1.8.1.** [Установка](SETUP_RU.md) · [Режимы и примеры](docs/CLI_REFERENCE_RU.md) · [Документация](docs/INDEX.md) · [История 1.7.0](docs/RELEASE_NOTES_1.7.0.md)
 
 ```sh
 python tools/harness.py mode explain --probe
@@ -96,7 +96,7 @@ Git clone и автоматический GitHub «Source code ZIP» содер�
 готовых бинарников. Для сборки helper из Git нужны Rust **1.90.0**, Cargo и
 C toolchain; при использовании готового bundle они не нужны.
 
-Для 1.8.0 выберите сборку под вашу платформу или общий ZIP с обеими платформами. Все пользовательские архивы исключают тесты Harness и инструменты разработки. Для разработки и пересборки Rust нужен полный клон Git. В автоматический архив исходников Git не попадают тесты, контрольные примеры, Rust и инструменты сборки. Сравните контрольную сумму с `SHA256SUMS` командой `sha256sum agent-harness-1.8.0.zip` в Linux или `Get-FileHash .\agent-harness-1.8.0.zip -Algorithm SHA256` в PowerShell.
+Для 1.8.1 выберите сборку под вашу платформу или общий ZIP с обеими платформами. Все пользовательские архивы исключают тесты Harness и инструменты разработки. Для разработки и пересборки Rust нужен полный клон Git. В автоматический архив исходников Git не попадают тесты, контрольные примеры, Rust и инструменты сборки. Сравните контрольную сумму с `SHA256SUMS` командой `sha256sum agent-harness-1.8.1.zip` в Linux или `Get-FileHash .\agent-harness-1.8.1.zip -Algorithm SHA256` в PowerShell.
 Распакуйте пакет **в постоянный каталог**: профиль будет ссылаться на его файлы.
 Состав, source revision и проверки указаны в `release-manifest.json` и
 `VERIFICATION.json`. Не подменяйте бинарник bundle файлом от другой версии.
@@ -116,7 +116,7 @@ C toolchain; при использовании готового bundle они н
 Выполняйте команды из распакованного package root. Замените путь в `cd`:
 
 ```bash
-cd "$HOME/tools/agent-harness-1.8.0"
+cd "$HOME/tools/agent-harness-1.8.1"
 HARNESS_HOME="${CODEX_HOME:-$HOME/.codex}"
 HARNESS_SKILLS="$HOME/.agents/skills"
 HARNESS_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
@@ -139,7 +139,7 @@ python3 tools/harness.py install --codex-home "$HARNESS_HOME" --skills-home "$HA
 Python executable. Команды выполняются из постоянного package root:
 
 ```powershell
-Set-Location (Join-Path $HOME "Tools\agent-harness-1.8.0")
+Set-Location (Join-Path $HOME "Tools\agent-harness-1.8.1")
 $HarnessHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }
 $HarnessSkills = Join-Path $HOME ".agents\skills"
 $HarnessState = Join-Path $HOME ".local\state\agent-harness"
