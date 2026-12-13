@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 from .codex_execution import _binary_hash, _codex_home, _log_digest, _duplicate_free, sanitized
@@ -64,7 +65,7 @@ def identity(adapter,root):
         'metadata_sha256':hashlib.sha256(read_regular_file(adapter.metadata_path,max_bytes=4*1024*1024)).hexdigest(),
         'implementation':[{'path':str(Path(__file__).with_name(name)),
             'sha256':hashlib.sha256(read_regular_file(Path(__file__).with_name(name))).hexdigest()}
-            for name in ('codex_models.py','codex_qualification.py','codex_app_server.py','codex_policy_probe.py','codex_tool_catalog.py','codex_execution.py','runner.py')]}
+            for name in ('codex_models.py','codex_qualification.py','codex_app_server.py','codex_policy_probe.py','codex_tool_catalog.py','codex_execution.py','installation.py','runner.py')]}
 
 
 def args(adapter,*,discovery=False):
@@ -260,40 +261,73 @@ class Qualification:
 
 
 def hook_identity(adapter,client,root):
-    """Keep the required harness bootstrap; reject opaque/agent model hooks."""
-    value=client.request('hooks/list',{'cwds':[str(root)]})
-    if not isinstance(value.get('data'),list):raise HarnessError('Native hook inventory unavailable')
-    hooks=[]
-    for entry in value['data']:
-        if entry.get('errors'):raise HarnessError('Native hook discovery is incomplete')
-        hooks.extend(hook for hook in entry.get('hooks',[]) if hook.get('enabled'))
-    if not hooks:return []
-    home=_codex_home(adapter.environment)
-    pointer=strict_json(read_regular_file(home/'harness-machine.json',max_bytes=65536))
-    package=canonical_directory(pointer['package_root'])
-    from .installation import hook_payload
-    launcher,payload,_=hook_payload(package,home)
-    if read_regular_file(launcher,max_bytes=65536)!=payload:
-        raise HarnessError('Native harness lifecycle launcher drift')
-    import shlex
+    """Qualify only effective native commands bound to an active installation."""
+    value = client.request("hooks/list", {"cwds": [str(root)]})
+    entries = value.get("data") if isinstance(value, dict) else None
+    if not isinstance(entries, list) or len(entries) > 1:
+        raise HarnessError("Native hook inventory unavailable")
+    hooks = []
+    for entry in entries:
+        if (not isinstance(entry, dict) or entry.get("cwd") != str(root)
+                or entry.get("errors") != [] or not isinstance(entry.get("hooks"), list)):
+            raise HarnessError("Native hook discovery is incomplete")
+        for hook in entry["hooks"]:
+            if not isinstance(hook, dict) or type(hook.get("enabled")) is not bool:
+                raise HarnessError("Malformed native hook inventory")
+            if hook["enabled"]:
+                hooks.append(hook)
+    if not hooks:
+        return []
+
+    from .installation import installed_hook_authority
     from .receipt_identity import package_build_digest
-    library=package/'src'/'agent_harness'
-    if not library.is_dir():library=package/'agent_harness'
-    package_digest=package_build_digest(library)
-    result=[]
+    try:
+        home = canonical_directory(_codex_home(adapter.environment))
+        raw = read_regular_file(home / "harness-machine.json", max_bytes=65536)
+        pointer = strict_json(raw)
+        state = canonical_directory(pointer["installation_state"])
+        package = canonical_directory(pointer["package_root"])
+        source, source_digest, installed = installed_hook_authority(
+            package, home, state, hashlib.sha256(raw).hexdigest())
+    except (OSError, KeyError, TypeError, ValueError, RecursionError) as error:
+        raise HarnessError("BLOCKED_NOT_QUALIFIED: native hook installation binding invalid") from error
+
+    events = {name[0].lower() + name[1:]: name for name in installed}
+    library = package / "src" / "agent_harness"
+    if not library.is_dir():
+        library = package / "agent_harness"
+    package_digest = package_build_digest(library)
+    result = {}
     for hook in hooks:
-        command=hook.get('command','')
-        argv=shlex.split(command)
-        if (hook.get('handlerType')!='command' or hook.get('eventName')!='sessionStart'
-                or hook.get('trustStatus') not in {'trusted','managed'} or len(argv)!=2
-                or argv[1]!=str(launcher) or not Path(argv[0]).samefile(__import__('sys').executable)):
-            raise HarnessError('BLOCKED_NOT_QUALIFIED: unsupported native hook authority')
-        result.append({'event':hook['eventName'],'command_digest':digest(command),
-            'native_hash':hook['currentHash'],'source':hook['sourcePath'],
-            'source_digest':hashlib.sha256(read_regular_file(hook['sourcePath'])).hexdigest(),
-            'launcher':str(launcher),'launcher_digest':hashlib.sha256(payload).hexdigest(),
-            'package_root':str(package),'package_digest':package_digest})
-    return result
+        event = hook.get("eventName")
+        if not isinstance(event, str) or event not in events or event in result:
+            raise HarnessError("BLOCKED_NOT_QUALIFIED: unknown or duplicate native hook event")
+        name = events[event]
+        launcher, launcher_digest, group, index = installed[name]
+        command = group["hooks"][0]["command"]
+        native_hash = hook.get("currentHash")
+        key = hook.get("key")
+        source_path = hook.get("sourcePath")
+        native_event = re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+        key_parts = key.rsplit(":", 3) if isinstance(key, str) else []
+        # Codex clamps the non-blocking SessionEnd notification at discovery.
+        timeout = 3 if name == "SessionEnd" else group["hooks"][0]["timeout"]
+        if (hook.get("handlerType") != "command" or hook.get("command") != command
+                or hook.get("trustStatus") not in ("trusted", "managed")
+                or hook.get("source") != "user" or not isinstance(source_path, str) or Path(source_path) != source
+                or len(key_parts) != 4 or Path(key_parts[0]) != source
+                or key_parts[1:] != [native_event, str(index), "0"]
+                or hook.get("async") is not False or hook.get("matcher") != group.get("matcher")
+                or type(hook.get("timeoutSec")) is not int or hook["timeoutSec"] != timeout
+                or hook.get("additionalContextLimit") != group["hooks"][0].get("additionalContextLimit")
+                or any(hook.get(field) is not None for field in ("pluginId", "environmentId", "statusMessage"))
+                or not isinstance(native_hash, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", native_hash)):
+            raise HarnessError("BLOCKED_NOT_QUALIFIED: unsupported native hook authority")
+        result[event] = {"event": event, "command_digest": digest(command), "native_hash": native_hash,
+                         "source": str(source), "source_digest": source_digest,
+                         "launcher": str(launcher), "launcher_digest": launcher_digest,
+                         "package_root": str(package), "package_digest": package_digest}
+    return [result[event] for event in sorted(result)]
 
 
 def _write(path,value):

@@ -107,7 +107,7 @@ def compile_task(args):
                 read_only=read_only, allowed_write_scopes=args.write, repository_revision=revision)
     if revision == "non-git":
         task.pop("repository_revision")
-    contract = normalize(dict(schema_version=1, mode="managed", task=task,
+    contract = normalize(dict(schema_version=1, mode="managed", task=task, memory=True, ledger="inform",
         budgets=dict(max_wall_seconds=args.seconds, max_attempts=args.attempts,
                      **({"max_tokens": args.max_tokens} if args.max_tokens is not None else {})),
         acceptance=[dict(id=k, kind="command", required=True, argv=command, timeout=min(600, args.seconds))
@@ -151,6 +151,7 @@ def dispatch(argv):
             target = "specialist"
         write_json(dict(recipe=args.recipe, mode="preview", profile=profile, worker=routes(profile)[target],
                         scope=args.write, checks=contract["acceptance"], budgets=contract["budgets"],
+                        memory=contract["memory"], ledger=contract["ledger"],
                         hints=hints, fresh_review=True, requires_clean_git_root=True), max_bytes=4096)
         return 0
     from .cache_gc import store, auto_clean

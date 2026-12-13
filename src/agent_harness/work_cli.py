@@ -54,6 +54,11 @@ def _print(value, style):
         print("Reason: " + value["reason"])
         print("Candidate: " + value["cwd"])
         print("Evidence current: " + str(value["evidence_current"]))
+        if "verification" in value:
+            verification = value["verification"]
+            print(f"Execution: {verification['execution']} | Source current: {verification['source_current']}"
+                  f" | Independent review required: {verification['independent_review_required']}"
+                  f" | Independent review current: {verification['independent_review_current']}")
 
 
 def _foreground(supervisor, callback):
@@ -67,11 +72,7 @@ def _run_with_signals(supervisor, callback):
         return callback()
     previous = {}
     def request_cancel(signum, frame):
-        from .strict_yaml import dump
-        from .core import now
-        dump(supervisor.path / "cancel.yaml", {"schema_version": 1, "reason": "foreground signal " + str(signum), "timestamp": now()},
-             {"type": "object", "properties": {"schema_version": {"const": 1}, "reason": {"type": "string"},
-                 "timestamp": {"type": "string", "format": "utc"}}, "required": ["schema_version", "reason", "timestamp"]})
+        supervisor.request_signal_cancel(signum)
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous[sig] = signal.getsignal(sig)
@@ -177,16 +178,22 @@ def dispatch(argv, *, require_current=False):
             elif args.action == "watch":
                 if not 0.1 <= args.interval <= 60 or not 0 < args.timeout <= 604800:
                     raise HarnessError("watch interval/timeout outside bounded limits")
-                start, generation = time.monotonic(), None
-                while time.monotonic() - start < args.timeout:
+                deadline = time.monotonic() + args.timeout
+                previous = None
+                while time.monotonic() < deadline:
                     supervisor.load()
                     result = supervisor.status()
-                    if result["generation"] != generation:
+                    observed = (result["generation"], result["status"])
+                    if observed != previous:
                         _print(result, args.format)
-                        generation = result["generation"]
-                    if result["status"] in TERMINAL or result["status"].startswith("BLOCKED_"):
+                        previous = observed
+                    if (result["status"] in TERMINAL | {"UNKNOWN_OUTCOME", "RECOVERY_REQUIRED"}
+                            or result["status"].startswith("BLOCKED_")):
                         return int(result["status"] != "ACCEPTED")
-                    time.sleep(args.interval)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(args.interval, remaining))
                 return 1
             else:
                 supervisor.load()

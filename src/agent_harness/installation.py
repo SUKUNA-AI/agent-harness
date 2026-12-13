@@ -855,6 +855,53 @@ def hook_payload(package, home, owned_handler=None, *, event=False):
     return launcher, payload, _owned_hook_alias(handler, owned_handler, launcher)
 
 
+def installed_hook_authority(package, home, state, pointer_digest):
+    """Bind native hook qualification to the active install's exact groups."""
+    manifest = active_manifest(state)
+    if not manifest or Path(manifest["package_root"]) != package:
+        raise InstallError("Native hooks lack a current package installation")
+    owned = {entry["path"]: entry for item in reversed(manifest_chain(manifest))
+             for entry in item["files"]}
+
+    def binding(path, kind):
+        entry = owned[str(path)]
+        if entry["kind"] != kind:
+            raise InstallError("Native hook target lacks installation ownership")
+        if "parent_binding" in entry:
+            verify_parent_binding(path, entry["parent_binding"])
+        return entry
+
+    if binding(home / "harness-machine.json", "owned")["after_sha256"] != pointer_digest:
+        raise InstallError("Native hook machine pointer drift")
+    source = home / "hooks.json"
+    meta = binding(source, "hooks")["meta"]
+    raw = read_regular_file(source, max_bytes=2 * 1024 * 1024)
+    configured = _hook_document(raw)["hooks"]
+    events = meta.get("events", {})
+    if not isinstance(events, dict) or set(events) not in (set(), set(EVENT_HOOKS)):
+        raise InstallError("Native hook event ownership is incomplete")
+
+    handlers = {}
+    for event, event_meta in {"SessionStart": meta, **events}.items():
+        recorded = event_meta["handler_after"]
+        launcher, payload, handler = hook_payload(
+            package, home, recorded, event=event != "SessionStart")
+        if canonical(handler) != canonical(recorded):
+            raise InstallError("Native hook handler differs from current installed command")
+        groups = configured.get(event)
+        if not isinstance(groups, list):
+            raise InstallError("Native hook group is missing or invalid")
+        expected = canonical(handler)
+        matching = [index for index, group in enumerate(groups) if any(_harness_commands(group))]
+        if len(matching) != 1 or canonical(groups[matching[0]]) != expected:
+            raise InstallError("Native hook group is missing, duplicated or modified")
+        handlers[event] = (launcher, digest(payload), handler, matching[0])
+        if (binding(launcher, "owned")["after_sha256"] != digest(payload)
+                or read_regular_file(launcher, max_bytes=65536) != payload):
+            raise InstallError("Native hook launcher drift")
+    return source, digest(raw), handlers
+
+
 def _harness_commands(value):
     if isinstance(value, dict):
         for key, child in value.items():

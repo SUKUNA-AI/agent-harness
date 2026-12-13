@@ -258,4 +258,4 @@ class OperationTests(unittest.TestCase):
         else:
             (self.base / "cache").symlink_to(self.source, target_is_directory=True)
         self.assertEqual("unavailable", cache_gc.auto_clean(self.base)["status"])
-        self.assertFalse((self.source / "harness-v1").exists())
+        self.assertFalse((self.source / "harness-v2").exists())

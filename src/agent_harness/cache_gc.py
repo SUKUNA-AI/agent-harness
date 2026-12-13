@@ -1,11 +1,12 @@
 """Opt-in disposable content store. No traversal of run stores or databases.
 
-Only the producer of rebuildable bytes calls store(). Every mutator takes
-the same exclusive lock. A crashed writer leaves a lock for manual inspection.
+Only the producer of rebuildable bytes calls store(). Every mutator locks
+the same permanent anchor. The kernel releases the lock on process exit.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -21,30 +22,66 @@ MAX_BYTES = 512 * 1024 * 1024
 MAX_ENTRIES = 16384
 MAX_ITEM = 64 * 1024 * 1024
 _NAME = re.compile(r"([a-f0-9]{64})\.(cache|temp)\Z")
-_LOCK = "owner.lock"
+_LOCK = "owner.guard"
+_LOCK_TIMEOUT = 0.5
 _OWNER = "harness-owner.json"
 
 
 def _root(state_dir):
-    return Path(os.path.abspath(state_dir)) / "cache" / "harness-v1"
+    # A v1 empty owner.lock cannot distinguish a live old writer from a crash.
+    # Keep that whole namespace readable by old clients and existing run paths.
+    return Path(os.path.abspath(state_dir)) / "cache" / "harness-v2"
+
+
+class _CacheBusy(HarnessError):
+    pass
 
 
 @contextmanager
 def _exclusive(parent):
-    fd = parent.open(os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    info = None
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = parent.open(flags, mode=0o600)
     try:
         info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size
+                or getattr(info, "st_file_attributes", 0) & 0x400):
+            raise HarnessError("Unrecognized cache lock anchor")
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                # Byte locks may extend beyond EOF, so the anchor stays empty.
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        elif os.name == "posix":
+            import fcntl
+
+            def acquire():
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            raise HarnessError("Cache kernel locking is unsupported")
+        deadline = time.monotonic() + _LOCK_TIMEOUT
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as error:
+                if error.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _CacheBusy("Disposable cache is busy") from error
+                time.sleep(min(0.05, remaining))
+        parent.check()
+        if not os.path.samestat(info, parent.path.lstat()):
+            raise HarnessError("Cache lock anchor changed during acquisition")
         yield
     finally:
         os.close(fd)
-        if info and os.path.samestat(info, parent.path.lstat()):
-            parent.unlink()
 
 
 def _verify_owner(parent, *, create=False):
     root = parent.path.parent
-    expected = canonical({"owner": "agent-harness", "purpose": "disposable-v1",
+    expected = canonical({"owner": "agent-harness", "purpose": "disposable-v2",
                           "directory": parent.physical_identity()})
     marker = root / _OWNER
     if create and not marker.exists():
@@ -108,7 +145,7 @@ def _scan(parent, report, *, apply):
         for index, entry in enumerate(entries):
             if index >= MAX_ENTRIES:
                 raise HarnessError("Cache inventory exceeds limit")
-            if entry.name == _OWNER or (entry.name == _LOCK and apply):
+            if entry.name in {_OWNER, _LOCK}:
                 continue
             if entry.name.endswith((".lock", ".guard")):
                 report["status"] = "busy"
@@ -157,14 +194,15 @@ def clean(state_dir, *, apply=False, details=False):
     except FileNotFoundError:
         return report
     with parent:
-        _verify_owner(parent)
         if apply:
             try:
                 with _exclusive(parent):
+                    _verify_owner(parent)
                     _scan(parent, report, apply=True)
-            except FileExistsError:
+            except _CacheBusy:
                 report["status"] = "busy"
         else:
+            _verify_owner(parent)
             _scan(parent, report, apply=False)
     return report
 
