@@ -600,7 +600,9 @@ def review_candidate(supervisor, run, candidate):
         return None
     if completion["payload"]["dispatch_state"] == "not_dispatched_proven":
         target = "TIMED_OUT" if completion["payload"]["outcome"] == "timed_out" else "BLOCKED_AMBIGUOUS"
-        supervisor.transition(target, "NOT_DISPATCHED: reviewer refused before process creation")
+        from .runner import redact
+        detail = redact(completion["payload"].get("error") or "reviewer refused before process creation")
+        supervisor.transition(target, "NOT_DISPATCHED: " + detail[:512] + " (receipt " + completion["record_id"] + ")")
         return None
     if (completion["payload"]["outcome"] != "completed" or completion["payload"]["process_tree_stopped"] is False
             or supervisor.contract["schema_version"] == 2 and completion["payload"]["process_tree_stopped"] is not True):

@@ -1,6 +1,7 @@
 """Foreground execution supervisor: edit, freeze, independent check, bounded repair."""
 from __future__ import annotations
 
+from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,8 +41,46 @@ TRANSITIONS = {
 }
 INTERRUPTS = BLOCKED | {"CANCEL_REQUESTED", "CANCELLED", "TIMED_OUT", "UNKNOWN_OUTCOME", "FAILED_TERMINAL"}
 
+CANCEL_SCHEMA = {"type": "object", "properties": {"schema_version": {"const": 1},
+    "reason": {"type": "string"}, "timestamp": {"type": "string", "format": "utc"}},
+    "required": ["schema_version", "reason", "timestamp"]}
+
 
 class Supervisor:
+    @contextmanager
+    def _decision_guard(self):
+        """Serialize stop with the short final publication, never with execution or gate."""
+        from .core import _os_lock
+        from .supervisor_store import _ordinary
+        anchor = self.store.path(".decision.guard")
+        _ordinary(anchor, missing_ok=True)
+        until = time.monotonic() + 30
+        with ExitStack() as stack:
+            while True:
+                try:
+                    stack.enter_context(_os_lock(anchor))
+                    break
+                except HarnessError as error:
+                    if "Resource busy" not in str(error) or time.monotonic() >= until:
+                        raise
+                    time.sleep(0.02)
+            yield
+
+    def _cancel_if_requested(self):
+        if not (self.path / "cancel.yaml").exists():
+            return False
+        self.store.read("cancel.yaml", CANCEL_SCHEMA)
+        self.transition("CANCEL_REQUESTED", "Persisted cancellation observed before final publication")
+        self.transition("CANCELLED", "No new acceptance after cancellation")
+        return True
+
+    def request_signal_cancel(self, signum):
+        # A foreground signal can interrupt the same thread that holds the
+        # publication lock. Never block waiting for our own lock.
+        if not self.state or self.state["status"] not in TERMINAL:
+            self.store.write("cancel.yaml", {"schema_version": 1,
+                "reason": "foreground signal " + str(signum), "timestamp": now()}, CANCEL_SCHEMA)
+
     @property
     def profiled(self):
         from .model_profiles import active
@@ -277,7 +316,35 @@ class Supervisor:
         from .execution_receipts import ExecutionReceipts
         return ExecutionReceipts(self)
 
-    def plan_progress(self):
+    def _native_execution(self, accounting):
+        """Bind the final attempt to a real invocation before accepting its work."""
+        state = self.state
+        if not state["attempts_used"]:
+            return "not_started"
+        roots = [r for r in accounting["intents"].values() if r["node_id"] == "@root"
+                 and r["attempt_id"] == "attempt-" + str(state["attempts_used"])
+                 and r["payload"]["contract_digest"] == state["contract_digest"]
+                 and r["payload"]["checkout"] == state["cwd"]]
+        if len(roots) != 1:
+            return "unverified"
+        completion = accounting["completions"].get(roots[0]["invocation_id"])
+        if completion is None:
+            return "unverified"
+        payload = completion["payload"]
+        if payload["dispatch_state"] == "not_dispatched_proven":
+            return "not_dispatched"
+        if payload["outcome"] == "completed" and payload["process_tree_stopped"] is True:
+            return "completed"
+        # Legacy native recovery can verify an actual edit after losing the
+        # terminal stream. It cannot infer an answer to a read-only task.
+        if (self.contract["schema_version"] == 1 and not self.contract["task"]["read_only"]
+                and payload["outcome"] == "unknown" and payload["turn_started"]
+                and payload["process_tree_stopped"] is True and state["candidate_digest"]
+                and state["candidate_digest"] != state["baseline_digest"]):
+            return "reconciled_edit"
+        return "unverified"
+
+    def plan_progress(self, accounting=None):
         """All persisted nodes, including nodes with no agent projection yet."""
         from . import plan_quality
         def counts(rows):
@@ -302,7 +369,10 @@ class Supervisor:
                     refs = [passed[key] for key in ids if key in passed]
                     coverage.append(dict(id=requirement["id"], evidence_ids=refs,
                                          status="accepted" if refs and len(refs) == len(ids) else "pending"))
-            return {"complete": self.contract["mode"] != "managed", "nodes": [], "never_started": [],
+            execution = (self._native_execution(accounting or self.receipts().reconcile_usage())
+                         if self.contract["mode"] == "native" else "not_started")
+            return {"complete": execution in {"completed", "reconciled_edit"}, "execution": execution,
+                "nodes": [], "never_started": [],
                 "requirements": coverage, "coverage_counts": counts(coverage), "plan_quality": quality,
                 "mission_generation": self.contract.get("mission", {}).get("generation"), "plan_generation": None}
         from .scheduling import validate_plan
@@ -796,6 +866,9 @@ class Supervisor:
         candidate = run.freeze()
         self.state["metrics"]["snapshot_seconds"] = self.state["metrics"].get("snapshot_seconds", 0) + time.monotonic() - snapshot_start
         self.state["candidate_digest"] = candidate["digest"]
+        if self.contract["mode"] == "native" and not self.plan_progress()["complete"]:
+            self.transition("UNKNOWN_OUTCOME", "Native task lacks a confirmed execution for the current attempt")
+            return False
         self.transition("VERIFYING", "fresh immutable candidate and toolchain captured")
         results = []
         state = run.state()
@@ -843,9 +916,7 @@ class Supervisor:
             if review["verdict"] == "blocked":
                 self.transition("BLOCKED_AMBIGUOUS", "Fresh reviewer could not establish final-candidate correctness")
                 return False
-        if (self.path / "cancel.yaml").exists():
-            self.transition("CANCEL_REQUESTED", "Persisted cancellation observed before final gate publication")
-            self.transition("CANCELLED", "No new acceptance after cancellation")
+        if self._cancel_if_requested():
             return False
         if not quality_publication_guard("before_core_gate"):
             return False
@@ -860,21 +931,25 @@ class Supervisor:
                 verdict = {"verdict": "rejected", "errors": errors}
         if verdict["verdict"] == "accepted" and not quality_publication_guard("before_accepted_report"):
             return False
-        self.store.write("acceptance/report.yaml", {"schema_version": 1, "verdict": verdict},
-                         {"type": "object", "properties": {"schema_version": {"const": 1},
-                            "verdict": {"type": "object", "additionalProperties": True}}, "required": ["schema_version", "verdict"]})
-        if verdict["verdict"] == "accepted":
-            if not quality_publication_guard("before_PASS"):
+        with self._decision_guard():
+            if self._cancel_if_requested():
                 return False
-            for progress in self.state["acceptance"]:
-                if progress["required"] and progress["status"] == "pending":
-                    progress["status"] = "passed"  # Non-command criterion confirmed by the exact gate receipt.
-            self.transition("PASS", "all required criteria and bound evidence verified by existing gate")
-            if not quality_publication_guard("before_ACCEPTED"):
-                return False
-            self.transition("ACCEPTED", "independent acceptance complete")
-            return True
-        failed = next((result for result in results if result["status"] != "passed"),
+            self.store.write("acceptance/report.yaml", {"schema_version": 1, "verdict": verdict},
+                             {"type": "object", "properties": {"schema_version": {"const": 1},
+                                "verdict": {"type": "object", "additionalProperties": True}}, "required": ["schema_version", "verdict"]})
+            if verdict["verdict"] == "accepted":
+                if not quality_publication_guard("before_PASS") or self._cancel_if_requested():
+                    return False
+                for progress in self.state["acceptance"]:
+                    if progress["required"] and progress["status"] == "pending":
+                        progress["status"] = "passed"  # Non-command criterion confirmed by the exact gate receipt.
+                self.transition("PASS", "all required criteria and bound evidence verified by existing gate")
+                if not quality_publication_guard("before_ACCEPTED") or self._cancel_if_requested():
+                    return False
+                self.transition("ACCEPTED", "independent acceptance complete")
+                return True
+        required = {check["id"] for check in self.contract["acceptance"] if check["required"]}
+        failed = next((result for result in results if result["check_id"] in required and result["status"] != "passed"),
                       {"status": "rejected", "errors": verdict["errors"]})
         failed = dict(failed)
         failed["errors"] = verdict["errors"]
@@ -997,6 +1072,7 @@ class Supervisor:
         if new_attempt is not None and (not isinstance(new_attempt,str) or not new_attempt.strip()):
             raise HarnessError("Explicit retry requires a nonempty authorized hypothesis")
         self._explicit_tool_retry = new_attempt is not None
+        self._reopen_node = None
         with self.store.lease("explicit foreground recovery"):
             if repair_journal:
                 self.store.repair_torn_tail()
@@ -1054,7 +1130,12 @@ class Supervisor:
                 if self.state["attempts_used"] >= self.state["max_attempts"] or self.remaining() <= 0:
                     raise HarnessError("Explicit retry cannot enlarge original attempt/deadline budget")
                 if self.state['status'] == 'NO_PROGRESS':
-                    if preparation_failure is None:
+                    if preparation_failure is None and not self.state["current_failure"]:
+                        if self.contract["mode"] != "managed" or not self.state["plan_path"]:
+                            raise HarnessError("No current root failure or executable node for explicit retry")
+                        from .managed_execution import reopen_failed_node
+                        self._reopen_node = reopen_failed_node(self, accounting, new_attempt)
+                    elif preparation_failure is None:
                         from .failure_policy import PreparationFailure
                         subject,_ = root_preparation.binding(self,'repair',include_hypothesis=False)
                         proof = dict(failure_signature=self.state['current_failure']['signature'],
@@ -1063,7 +1144,7 @@ class Supervisor:
                             raise HarnessError('Explicit no-progress reopening lacks original unchanged-failure proof')
                         root_preparation.handle_failure(self,PreparationFailure('NO_PROGRESS','core_prepare',
                             self.state['current_failure']['detail'],proof=proof))
-                    committed_root_repair = True
+                    committed_root_repair = self._reopen_node is None
                 root_preparation.reconcile_failure(self, new_attempt=new_attempt)
                 # This is an explicit new attempt, not automatic resurrection.
                 self.state["status"] = "RECOVERY_REQUIRED"
@@ -1086,9 +1167,7 @@ class Supervisor:
             if (self.path / "cancel.yaml").exists():
                 # Recovery preserves the original cancellation; resume is not
                 # authorization to remove a stop condition.
-                self.store.read("cancel.yaml", {"type": "object", "properties": {"schema_version": {"const": 1},
-                    "reason": {"type": "string"}, "timestamp": {"type": "string", "format": "utc"}},
-                    "required": ["schema_version", "reason", "timestamp"]})
+                self.store.read("cancel.yaml", CANCEL_SCHEMA)
                 self.transition("CANCEL_REQUESTED", "Persisted cancellation reconciled; no new model work")
                 self.transition("CANCELLED", "Owned processes absent after cancellation")
                 return self.write_report()
@@ -1100,16 +1179,20 @@ class Supervisor:
                 self.state["metrics"]["missing_usage_turns"] += 1
             self.state["process_identity"] = None
             self.state["process_status"] = "reconciled_dead"
-            if self.state["status"] not in BLOCKED | {"UNKNOWN_OUTCOME", "RECOVERY_REQUIRED", "FREEZING"}:
+            # Only native recovery continues directly from FREEZING. Managed
+            # recovery must reconcile the plan and the prior integration first.
+            if (self.state["status"] not in BLOCKED | {"UNKNOWN_OUTCOME", "RECOVERY_REQUIRED"}
+                    and not (self.state["status"] == "FREEZING" and self.contract["mode"] == "native")):
                 self.transition("UNKNOWN_OUTCOME", "interrupted phase; reconcile source and process before any edit")
             if self.state["status"] == "UNKNOWN_OUTCOME":
                 self.transition("RECOVERY_REQUIRED", "owned process is absent; independent verification precedes retry")
-            if (self.profiled and self.contract["mode"] == "native" and not accounting["intents"]
-                    and self.state["status"] == "BLOCKED_ENVIRONMENT" and not self.state["core_run"]
+            if (self.contract["mode"] == "native" and not accounting["intents"]
+                    and self.state["status"] in {"BLOCKED_ENVIRONMENT", "RECOVERY_REQUIRED"}
+                    and not self.state["core_run"] and not preparation_failure and not unused_core
                     and not self.state["attempts_used"] and not self.state["thread_id"] and not pending):
                 if self.provenance()["snapshot_id"] != self.state["baseline_digest"]:
-                    raise HarnessError("Source changed during blocked profile admission")
-                self.transition("PREFLIGHT", "Profile verified before first dispatch")
+                    raise HarnessError("Source changed during blocked profile admission or before first dispatch")
+                self.transition("PREFLIGHT", "Baseline verified before first dispatch")
                 self._execute()
                 return self._loop()
             unused_initial = (unused_core is not None and unused_core['binding']['purpose'] == 'initial'
@@ -1163,11 +1246,12 @@ class Supervisor:
             return self._loop()
 
     def stop(self, reason="user requested stop"):
-        from .strict_yaml import dump
-        self.load()
-        dump(self.path / "cancel.yaml", {"schema_version": 1, "reason": reason, "timestamp": now()},
-             {"type": "object", "properties": {"schema_version": {"const": 1}, "reason": {"type": "string"},
-                 "timestamp": {"type": "string", "format": "utc"}}, "required": ["schema_version", "reason", "timestamp"]})
+        with self._decision_guard():
+            self.load()
+            if self.state["status"] in TERMINAL:
+                return {"run_id": self.state["run_id"], "status": self.state["status"],
+                        "reason": "Work already terminated before stop"}
+            self.store.write("cancel.yaml", {"schema_version": 1, "reason": reason, "timestamp": now()}, CANCEL_SCHEMA)
         return {"run_id": self.state["run_id"], "status": "CANCEL_REQUESTED", "reason": reason,
                 "note": "Foreground owner cancels its exact contained process; unknown writes require reconciliation"}
 
@@ -1205,7 +1289,7 @@ class Supervisor:
             "native_children_suppression_proof": "native-suppression-proof.yaml" if self.store.path("native-suppression-proof.yaml").exists() else None,
             "native_child_cap": "installed Codex setting; independent of managed slots",
             "generation": state["generation"], "evidence_current": None, "metrics": telemetry.report(state)}
-        result.update(progress=self.plan_progress(), generated_at=now(), as_of_generation=state["generation"],
+        result.update(progress=self.plan_progress(accounting), generated_at=now(), as_of_generation=state["generation"],
             execution_owner="managed_supervisor" if self.contract["mode"] == "managed" else "codex_native",
             model_profile=state["environment"]["model_profile"],
             verification_mode="core_gate_with_fresh_review" if self.needs_review else "legacy_core_gate",
@@ -1231,11 +1315,15 @@ class Supervisor:
             task_wall_clock_source="utc_elapsed_across_restarts", phase_clock="monotonic_process_local", parallel_phase_sum_is_wall_time=False)
         if self.recovery_required:
             result.update(status="RECOVERY_REQUIRED", reason="Journal repair awaits process/source reconciliation")
+        source_current = None
+        review_current = None
         if verify and state["core_run"]:
             try:
                 run = Run(state["core_run"])
                 self._assert_candidate_binding(run)
-                result["evidence_current"] = False if self.recovery_required else run.status(verify_evidence=True).get("evidence_current")
+                core_status = {} if self.recovery_required else run.status(verify_evidence=True)
+                source_current = core_status.get("source_current")
+                result["evidence_current"] = False if self.recovery_required else core_status.get("evidence_current")
             except (HarnessError, OSError, ValueError) as error:
                 result["evidence_current"] = False
                 result["evidence_error"] = redact(str(error))[:4096]
@@ -1249,8 +1337,10 @@ class Supervisor:
                 result.update(status="STALE", evidence_current=False,
                               reason="Recorded acceptance cannot establish the original token budget; missing/partial/legacy usage is not zero")
                 result["metrics"].update(accepted_tasks=0, time_to_acceptance_seconds=None)
-        if verify and state["status"] == "ACCEPTED" and self.contract["mode"] == "managed" and not result["progress"]["complete"]:
-            result.update(status="STALE", evidence_current=False, reason="DAG_INCOMPLETE: recorded acceptance lacks full plan/integration proof")
+        if verify and state["status"] == "ACCEPTED" and not result["progress"]["complete"]:
+            reason = ("DAG_INCOMPLETE: recorded acceptance lacks full plan/integration proof"
+                      if self.contract["mode"] == "managed" else "Native execution receipt missing or unresolved")
+            result.update(status="STALE", evidence_current=False, reason=reason)
             result["metrics"].update(accepted_tasks=0, time_to_acceptance_seconds=None)
         if verify and state["status"] == "ACCEPTED" and self.needs_review:
             from . import plan_quality
@@ -1266,6 +1356,7 @@ class Supervisor:
                 result["metrics"].update(accepted_tasks=0, time_to_acceptance_seconds=None)
             from .managed_review import evidence_errors
             errors = evidence_errors(self, state["candidate_digest"])
+            review_current = not errors
             if errors:
                 result.update(status="STALE", evidence_current=False, reason="; ".join(errors))
                 result["metrics"].update(accepted_tasks=0, time_to_acceptance_seconds=None)
@@ -1298,6 +1389,13 @@ class Supervisor:
                         "readiness": binding["readiness"], "provenance": ref})
                 except (HarnessError, OSError, ValueError):
                     result["tooling"]["agents"].append({"id": name, "status": "STALE", "provenance": ref})
+        if verify:
+            progress = result["progress"]
+            result["verification"] = {
+                "execution": progress.get("execution") or ("completed" if progress.get("execution_complete") else "incomplete"),
+                "required_checks_recorded_passed": result["required_passed"] == result["required_total"],
+                "independent_review_required": self.needs_review, "independent_review_current": review_current,
+                "source_current": source_current}
         result["current_phase"] = ("plan_quality:" + (quality["status"] if quality["phase"] == "approved" else quality["phase"])
             if quality.get("phase") and not quality["passed"] else result["status"].lower())
         if unresolved:

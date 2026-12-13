@@ -28,6 +28,45 @@ class NodeStopped(HarnessError):
         self.status = status
 
 
+def reopen_failed_node(supervisor, accounting, hypothesis):
+    """Authorize one stopped node, never a new root attempt or a fresh budget."""
+    state = supervisor.state
+    plan = supervisor.store.read(state["plan_path"], "agent-plan.tooling.v1.schema.json")
+    validate_plan(plan, supervisor.contract)
+    stopped = []
+    for node in plan["tasks"]:
+        path = supervisor.agent_path(node["id"])
+        if supervisor.store.path(path).exists():
+            agent = supervisor.store.read(path, "agent-state.v3.schema.json")
+            if agent["status"] == "failed" and agent.get("retry_decision", {}).get("status") == "NO_PROGRESS":
+                stopped.append((node, agent))
+    if len(stopped) != 1:
+        raise HarnessError("Explicit retry requires one uniquely stopped managed node")
+    node, agent = stopped[0]
+    name = node["id"]
+    attempts = agent["attempts_used"]
+    history = agent.get("failures", [])[-2:]
+    intents = [r for r in accounting["intents"].values() if r["node_id"] == name]
+    if (agent["id"] != name or agent["task_contract_digest"] != digest(node)
+            or agent.get("plan_digest") != digest(plan) or agent["max_attempts"] != node["max_attempts"]
+            or attempts != len(intents) or attempts >= node["max_attempts"]
+            or datetime.fromisoformat(agent["deadline"].replace("Z", "+00:00")) <= datetime.now().astimezone()
+            or len(history) != 2 or [r.get("attempt") for r in history] != [attempts-1, attempts]
+            or history[0].get("signature") != history[1].get("signature")
+            or history[0].get("snapshot_id") != history[1].get("snapshot_id")
+            or history[-1].get("completion_ref") != agent.get("completion_ref")):
+        raise HarnessError("Managed node retry lacks exact failure history or remaining budget")
+    for failure, intent in zip(history, intents[-2:], strict=True):
+        record = accounting["completions"].get(intent["invocation_id"])
+        if (not record or record["record_id"] != failure.get("completion_ref")
+                or record["plan_digest"] != agent["plan_digest"]
+                or record["attempt_id"] != f"{name}-{failure['attempt']}"
+                or record["payload"]["process_tree_stopped"] is not True
+                or record["payload"]["outcome"] not in {"completed", "failed"}):
+            raise HarnessError("Managed retry requires the exact stopped worker completions")
+    return name, digest(agent), hypothesis
+
+
 PROOF_SCHEMA = {"type": "object", "additionalProperties": False,
     "properties": {"schema_version": {"const": 1}, "binary_sha256": {"type": "string"},
         "version": {"type": "string"}, "observed_at": {"type": "string", "format": "utc"},
@@ -779,6 +818,10 @@ def execute_managed(supervisor, *, recovering=False):
                 supervisor.transition("FAILED_REPAIRABLE", "Node failed without new progress")
             supervisor.transition(decision["status"], "NODE_REPAIR_STOP: " + name + ": " + decision["reason"])
             return False
+        prepare_repair(name, agent)
+        return True
+
+    def prepare_repair(name, agent):
         if agent.get("integration_ref"):
             # Preserve the old checkout/patch and its evidence. Repair the actual
             # integrated base in a new owned checkout, under the same deadline.
@@ -790,7 +833,20 @@ def execute_managed(supervisor, *, recovering=False):
         state["metrics"]["repair_attempts"] += 1
         completed.discard(name)
         supervisor._save("bounded node repair with dependents closed: " + name)
-        return True
+
+    reopening = getattr(supervisor, "_reopen_node", None)
+    if reopening:
+        name, prior_digest, hypothesis = reopening
+        agent = agents.get(name)
+        if not agent or digest(agent) != prior_digest:
+            raise HarnessError("Stopped worker changed during explicit retry")
+        # The prior checkout and all recorded integrations were checked above.
+        from .runner import redact
+        agent["retry_decision"] = dict(action="repair", status="REPAIRING", reason=redact(hypothesis)[:2048])
+        agent["last_failure"] = (agent["last_failure"][:1000] + "\nExplicit retry: " + redact(hypothesis)[:1000])
+        if not agent.get("integration_ref"):
+            supervisor.store.write(supervisor.agent_path(name), agent, "agent-state.v3.schema.json")
+        prepare_repair(name, agent)
 
     def dispatch(pool, queue, wave):
         def needs_invocation(name):
